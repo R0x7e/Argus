@@ -1452,7 +1452,11 @@ async def lats_react_execute_node(state: dict) -> dict:
         })
 
         # 过滤: 只对 PROMOTED/HIGH_SIGNAL/NEEDS_EXPANSION 执行 Full ReAct
-        nodes = [n for n in nodes if n.status not in (NodeStatus.SEED, NodeStatus.KILLED)]
+        # 修复(B3): LOW_SIGNAL 节点同周期不送 Full ReAct — 低信号应降权
+        # 留待预算宽松时经 _collect_candidates 再被选中(原过滤只挡 SEED/KILLED,
+        # 每次筛选出的低信号节点立刻消耗同周期最高预算的 LLM ReAct)。
+        nodes = [n for n in nodes if n.status not in (
+            NodeStatus.SEED, NodeStatus.KILLED, NodeStatus.LOW_SIGNAL)]
 
     # 更新 remaining_ratio 基于已提取的 cycle/max_cycles
     remaining_ratio = 1.0 - (cycle / max(1, max_cycles))
@@ -1548,6 +1552,9 @@ async def lats_react_execute_node(state: dict) -> dict:
                 node_for_check.status = NodeStatus.NEEDS_EXPANSION
                 # v17: 记录回溯原因, 避免重复进入相同方向
                 node_for_check.observation_summary = f"backtracked: {result.status}"
+                # 修复(B4): 记录冷却周期 — _collect_candidates 在最近 2 个
+                # 周期内不再选中该节点, 防止反复重跑完整 ReAct 空转
+                node_for_check.last_backtrack_cycle = cycle
             else:
                 tree.mark_exhausted(result.node_id)
                 # v17: 记录 vuln_type 失败到知识库
@@ -1823,7 +1830,10 @@ async def lats_evaluate_node(state: dict) -> dict:
     pruned = 0
     budget_ratio = 1.0 - (cycle / max(1, max_cycles))
     for node in list(tree.nodes.values()):
-        if node.status not in (NodeStatus.EXHAUSTED, NodeStatus.PRUNED, NodeStatus.CONFIRMED_VULN):
+        # 修复(LB4): 剪枝豁免 KILLED — 原实现会对已 KILLED 节点再
+        # prune_node(状态覆盖为 PRUNED), 导致 graveyard 与统计计数不一致。
+        if node.status not in (NodeStatus.EXHAUSTED, NodeStatus.PRUNED,
+                               NodeStatus.CONFIRMED_VULN, NodeStatus.KILLED):
             if tree.should_prune(node, budget_ratio):
                 tree.prune_node(node.id)
                 pruned += 1

@@ -38,6 +38,22 @@ class ReactResult:
     new_facts: list[str] = field(default_factory=list)
 
 
+# 修复(LB3): finding 奖励按严重度分级(单调映射, 不破坏 UCB 选择方向)。
+# 原实现 finding 路径 reward 恒为 1.0, critical 与 low 同值,
+# 回传统计无法区分严重度。
+_SEVERITY_REWARD_MAP: dict[str, float] = {
+    "critical": 1.0, "high": 0.9, "medium": 0.7, "low": 0.5, "info": 0.4,
+}
+
+
+def _finding_reward(finding) -> float:
+    """按 finding 严重度计算奖励(缺省按 medium 0.7 处理)"""
+    sev = ""
+    if isinstance(finding, dict):
+        sev = str(finding.get("severity", ""))
+    return _SEVERITY_REWARD_MAP.get(sev, 0.7)
+
+
 def _parse_react_response(response_text: str) -> dict:
     """解析 LLM 的 ReAct 响应为结构化数据"""
     try:
@@ -314,7 +330,7 @@ async def react_agent_loop(
                         ))
                         return ReactResult(
                             node_id=node.id, status="finding", steps=steps,
-                            reward=1.0, finding=_fb_obs.finding,
+                            reward=_finding_reward(_fb_obs.finding), finding=_fb_obs.finding,
                             tool_results=[_fb_obs.tool_call] if _fb_obs.tool_call else [],
                             new_facts=_fb_obs.new_facts,
                         )
@@ -439,14 +455,15 @@ async def react_agent_loop(
                 task_id=context.task_id, agent="lats_react", event_type="react_step",
                 data={"node_id": node.id, "step": step_idx, "thought": thought,
                       "action": "report_finding", "action_params": finding_payload,
-                      "observation": "提交漏洞发现", "success": True, "reward": 1.0,
+                      "observation": "提交漏洞发现", "success": True,
+                      "reward": _finding_reward(finding_payload),
                       "new_facts": [], "vuln_confirmed": True, "duration_ms": 0, "tool_name": ""},
             )
             return ReactResult(
                 node_id=node.id,
                 status="finding",
                 steps=steps,
-                reward=1.0,
+                reward=_finding_reward(finding_payload),
                 finding=finding_payload,
                 tool_results=all_tool_results,
                 new_facts=all_new_facts,
@@ -538,7 +555,7 @@ async def react_agent_loop(
                 node_id=node.id,
                 status="finding",
                 steps=steps,
-                reward=1.0,
+                reward=_finding_reward(_finding),
                 finding=_finding,
                 tool_results=all_tool_results,
                 new_facts=all_new_facts,

@@ -109,6 +109,8 @@ EXPAND_PROMPT_TEMPLATE = """你是漏洞搜索树的扩展器。基于当前节�
 ]
 """
 
+# DEPRECATED: 无调用点(2026-08 低危审计), 保留供未来设计参考。
+# 分支价值评估现由 estimate_branch_value_v2 规则函数承担。
 VALUE_ESTIMATE_PROMPT_TEMPLATE = """你是漏洞挖掘路径的价值评估器。根据当前探索状态，估计这条路径最终发现漏洞的概率。
 
 路径信息：

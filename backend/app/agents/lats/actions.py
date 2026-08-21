@@ -56,6 +56,13 @@ class ActionType(str, Enum):
     RENDER_PAGE = "render_page"
     INTERACT_PAGE = "interact_page"
     DEEP_CRAWL = "deep_crawl"
+
+    # 修复(LB1): 元数据动作声明 — 扩展引擎/救援节点创建的节点动作名,
+    # 仅供节点追踪/诊断, 不可由 Agent 直接执行(execute_action 对未知动作
+    # 返回描述性观察而非中断)。
+    EXPLORE_DEPTH = "explore_depth"
+    RESCUE_RESEED = "rescue_reseed"
+    HDE_SELECT = "hde_select"
     ANALYZE_TRAFFIC = "analyze_traffic"
     RUN_POC = "run_poc"
 

@@ -202,23 +202,25 @@ class NodeResurrectionEngine:
                             ))
 
             # 规则2: 同endpoint + 同参数 → 新漏洞类型信号
+            # 修复(LB2): 原实现检查 ep_info.vuln_signals(EndpointInfo 无此字段,
+            # 规则恒 False 死代码)。改为基于存在的字段 — 端点"最近被成功探测过
+            # 且可达"(accessibility 已知/响应正常)视为高置信复活候选。
             if dead_endpoint and dead_param:
                 for ep_key, ep_info in (shared_knowledge.endpoints if shared_knowledge and hasattr(shared_knowledge, 'endpoints') else {}).items():
                     ep_url = getattr(ep_info, 'path', ep_key) if hasattr(ep_info, 'path') else ep_key
                     if ep_url != dead_endpoint:
                         continue
-                    if hasattr(ep_info, 'vuln_signals') and ep_info.vuln_signals:
-                        for vt, signal in ep_info.vuln_signals.items():
-                            if vt != dead_vuln and isinstance(signal, dict):
-                                conf = signal.get("confidence", 0)
-                                if conf > 0.5:
-                                    candidates.append(ResurrectionCandidate(
-                                        dead_node=dead_node,
-                                        new_param=dead_param,
-                                        new_vuln_type=vt,
-                                        reason=f"SharedKnowledge 新信号: {vt} @ {dead_endpoint}",
-                                        confidence=conf,
-                                    ))
+                    # 端点可达且最近探测过 → 值得用原漏洞类型复活再试
+                    _acc = getattr(ep_info, "accessibility", "unknown")
+                    _status = getattr(ep_info, "response_status", 0)
+                    if _acc in ("accessible", "auth_required") or _status == 200:
+                        candidates.append(ResurrectionCandidate(
+                            dead_node=dead_node,
+                            new_param=dead_param,
+                            new_vuln_type=dead_vuln,
+                            reason=f"SharedKnowledge 端点可达信号: {dead_endpoint}",
+                            confidence=0.6,
+                        ))
 
             # 规则3: 同endpoint → 新WAF绕过/技术栈
             if dead_endpoint and shared_knowledge:
@@ -329,6 +331,12 @@ class NodeResurrectionEngine:
         )
 
         tree.add_child(parent, new_node)
+
+        # 修复(B6): 继承源节点的端点能力元数据(http_method/form_fields/
+        # reachable) — 原实现复活节点不带 metadata, Level0 探测回退 GET 裸参,
+        # POST-only 注入点复活即再死。
+        if dead_node and hasattr(dead_node, "endpoint_metadata"):
+            new_node.endpoint_metadata = dict(dead_node.endpoint_metadata or {})
 
         # 记录复活历史
         self._resurrection_history[dead_node.id] = (

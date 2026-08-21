@@ -69,6 +69,8 @@ def compute_reward(observation: Observation) -> float:
     return max(-0.5, min(reward, 0.5))
 
 
+# DEPRECATED: 无调用点(2026-08 低危审计), 保留供未来设计参考,
+# 勿在业务路径引用。等价功能由 react_executor 的分步 reward 累计实现。
 def compute_trajectory_reward(steps: list[dict]) -> float:
     """
     计算整条轨迹的累积奖励
