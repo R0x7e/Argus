@@ -661,8 +661,13 @@ class BatchProber:
                 ))
             else:
                 probe_results.append(r)
-                if r.verdict == "needs_deeper_probe":
-                    needs_round2.append((i, nodes[i]))
+                # 修复(3.1): Round2 仅对"有注入参数"的 needs_deeper_probe 节点执行。
+        # 无参节点(error="no_param_available")保留 needs_deeper_probe 状态,
+        # 交由 ReAct discover_params/param_fuzzer 自行发现参数 —
+        # 原实现 round2 中 param=None 时 payload 不拼接, 6 个载荷全等裸 GET,
+        # 导致所有无参分支在 Level0 被必杀。
+        if r.verdict == "needs_deeper_probe" and r.param:
+            needs_round2.append((i, nodes[i]))
 
         # P3: Round 2 — 对 needs_deeper_probe 的节点执行深层探测
         if needs_round2:

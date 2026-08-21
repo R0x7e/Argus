@@ -1216,10 +1216,54 @@ async def lats_mcts_select_node(state: dict) -> dict:
             if not active:
                 await emit(task_id, "lats_mcts", "agent_stopped", {"node": "mcts_select"})
                 return {"selected_nodes": [], "events": []}
+            # 修复(3.4)①: batch_size 此前仅在 tree 分支赋值, endpoint 分支
+            # 使用 `k=batch_size` 直接 NameError → 整任务崩溃。此处提前定义。
+            batch_size = state.get("endpoint_batch_size") or pool.max_concurrent
             selected_ctxs = selector.select_top_k(active, k=batch_size)
-            # 将 PerEndpointContext 映射回 selected_nodes (兼容下游节点)
-            selected_ids = [ctx.endpoint_id for ctx in selected_ctxs]
-            selected_info = [ctx.to_dict() for ctx in selected_ctxs]
+
+            # 修复(3.4)②: endpoint 模式原实现不建树, 下游 react_execute 的
+            # tree.get_node 在 search_tree=None 时 AttributeError 崩溃。
+            # 改为: 将选中端点播种为轻量搜索树(SEED), 下游节点复用标准 tree 流程。
+            if state.get("search_tree") is None:
+                from .search_tree import SearchTree
+                stree = SearchTree()
+                _base_full = (bb.target_profile or {}).get("base_url", "")
+                root = SearchNode(
+                    id="root", parent_id=None, depth=0,
+                    state=NodeState(target_url=_base_full, current_endpoint="/",
+                                    current_param=None, vuln_type=""),
+                    status=NodeStatus.EXPLORING,
+                )
+                stree.set_root(root)
+                root_node = stree.get_root()
+                for ctx in selected_ctxs:
+                    ep_path = getattr(ctx, "endpoint_path", "") or "/"
+                    hints = getattr(ctx, "path_hints", []) or []
+                    vt = hints[0] if hints else "info_disclosure"
+                    child = stree.create_child_node(
+                        parent=root_node, action="hde_select",
+                        action_params={"endpoint": ep_path, "source": getattr(ctx, "source", "")},
+                        vuln_type=vt, endpoint=ep_path, param=None,
+                        value_estimate=0.6, created_at_cycle=cycle,
+                    )
+                    child.status = NodeStatus.SEED
+                    # 继承端点能力元数据(方法/表单字段), 供 Level0 探针使用
+                    if hasattr(ctx, "known_forms") and ctx.known_forms:
+                        child.endpoint_metadata = {
+                            "http_method": "POST" if ctx.known_forms else "GET",
+                            "form_fields": list(getattr(ctx, "known_params", []) or []),
+                            "reachable": True,
+                        }
+                state["search_tree"] = stree
+                logger.info("endpoint 模式: 播种 %d 个端点至搜索树", len(selected_ctxs))
+
+            stree = state["search_tree"]
+            # 返回树节点 id(下游全兼容), 而非 endpoint_id
+            selected_ids = [n.id for n in stree.nodes.values()
+                            if n.status == NodeStatus.SEED][:batch_size]
+            selected_info = [{"id": n.id[:8], "endpoint": n.state.current_endpoint,
+                              "type": n.state.vuln_type} for n in stree.nodes.values()
+                             if n.id in selected_ids]
             await emit(task_id, "lats_mcts", "endpoints_selected", {
                 "count": len(selected_ctxs), "endpoints": selected_info,
                 "mode": "endpoint",
@@ -1328,6 +1372,9 @@ async def lats_react_execute_node(state: dict) -> dict:
         timeout=30,
         max_retries=2,
         allowed_hosts=[host],
+        # 修复(3.3): 注入共享知识库 — 使端点步数配额检查、
+        # 成功向量/WAF 规则/参数记录等跨分支知识共享机制真正生效
+        _shared_knowledge=bb.shared_knowledge if bb else None,
     )
 
     nodes = [tree.get_node(nid) for nid in selected_ids if tree.get_node(nid)]
@@ -1446,6 +1493,21 @@ async def lats_react_execute_node(state: dict) -> dict:
         tree.backpropagate(result.node_id, result.reward)
 
         if result.status == "finding" and result.finding:
+            # 修复(3.2): 门禁 2 — finding 必须携带 tool_verified 证据标记。
+            # react_executor 已在两处 finding 出口注入; 未来新路径若缺失
+            # 该标记则拒绝确认, 防止无证据漏洞进入最终报告。
+            _ev = result.finding.get("evidence", {})
+            if not _ev.get("tool_verified"):
+                logger.warning(
+                    "finding 被证据门禁拒绝 (task=%s node=%s): evidence.tool_verified 缺失",
+                    task_id, result.node_id,
+                )
+                await emit(task_id, "lats_react", "finding_rejected", {
+                    "node_id": result.node_id, "reason": "evidence.tool_verified 缺失",
+                    "finding": str(result.finding)[:200],
+                })
+                continue
+
             tree.mark_confirmed(result.node_id)
             tree.record_finding(result.finding)
 

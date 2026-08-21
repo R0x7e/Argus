@@ -316,11 +316,10 @@ async def _execute_inject(params: dict, context: ExecutionContext, registry, sta
                         timestamp=_dt.datetime.now(_dt.timezone.utc).isoformat(),
                     )
                     # 通过 context 获取 SharedKnowledge
+                    # 修复(3.3): 直接 await(原 ensure_future 未 await 且为死分支),
+                    # context._shared_knowledge 现已在 graph 注入
                     if hasattr(context, '_shared_knowledge') and context._shared_knowledge:
-                        import asyncio
-                        asyncio.ensure_future(
-                            context._shared_knowledge.record_successful_vector(vector)
-                        )
+                        await context._shared_knowledge.record_successful_vector(vector)
             except Exception:
                 pass  # 记录失败不影响主流程
     else:

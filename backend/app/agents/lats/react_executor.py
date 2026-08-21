@@ -227,12 +227,13 @@ async def react_agent_loop(
             pass
         if not budget_result.get("can_continue", True):
             logger.info("P2: 端点步数超限 %s: %s", current_ep, budget_result.get("reason"))
+            # 修复(3.3): ReactResult 无 reason/total_steps 字段 —
+            # 原代码(接线前死分支)一旦触发会 TypeError。改为复用 error 字段。
             return ReactResult(
                 node_id=node.id, status="exhausted",
                 reward=accumulated_reward,
-                reason=f"端点预算耗尽: {budget_result.get('reason')}",
-                total_steps=len(steps),
-                steps=[s for s in steps if hasattr(s, 'reward')],
+                error=f"端点预算耗尽: {budget_result.get('reason')}",
+                steps=steps,
                 new_facts=all_new_facts,
             )
         # === Thought: 调用 LLM 决定下一步 ===
@@ -396,17 +397,48 @@ async def react_agent_loop(
             )
 
         if action_str == ActionType.REPORT_FINDING or action_str == "report_finding":
+            # 修复(3.2): 证据门禁 — LLM 直接 report_finding 必须基于本节点
+            # ReAct 循环内真实的成功工具调用(不可无证据凭空报告漏洞)。
+            # 无证据 → 拒绝并引导继续验证, 防止幻觉污染最终报告。
+            has_tool_evidence = any(
+                tc.success for tc in state.tool_history
+            )
+            if not has_tool_evidence:
+                logger.info(
+                    "report_finding 被证据门禁拒绝 (task=%s node=%s): 无成功工具调用",
+                    context.task_id, node.id,
+                )
+                steps.append(ThoughtStep(
+                    thought=thought,
+                    action="report_finding",
+                    action_params=action_params,
+                    observation="报告被拒绝: 缺少可复现的工具证据, 请先执行验证工具",
+                    reward=-0.1,
+                ))
+                return ReactResult(
+                    node_id=node.id,
+                    status="backtrack",
+                    steps=steps,
+                    reward=-0.1,
+                    error="report_finding_rejected_no_tool_evidence",
+                )
+
+            # 门禁通过: 注入 tool_verified 证据标记(供 graph 侧二次校验)
+            finding_payload = dict(action_params)
+            finding_payload.setdefault("evidence", {})
+            finding_payload["evidence"] = {**finding_payload["evidence"], "tool_verified": True}
+
             steps.append(ThoughtStep(
                 thought=thought,
                 action="report_finding",
-                action_params=action_params,
+                action_params=finding_payload,
                 observation="提交漏洞发现",
                 reward=1.0,
             ))
             await emit(
                 task_id=context.task_id, agent="lats_react", event_type="react_step",
                 data={"node_id": node.id, "step": step_idx, "thought": thought,
-                      "action": "report_finding", "action_params": action_params,
+                      "action": "report_finding", "action_params": finding_payload,
                       "observation": "提交漏洞发现", "success": True, "reward": 1.0,
                       "new_facts": [], "vuln_confirmed": True, "duration_ms": 0, "tool_name": ""},
             )
@@ -415,7 +447,9 @@ async def react_agent_loop(
                 status="finding",
                 steps=steps,
                 reward=1.0,
-                finding=action_params,
+                finding=finding_payload,
+                tool_results=all_tool_results,
+                new_facts=all_new_facts,
             )
 
         # === 执行动作 ===
@@ -496,12 +530,16 @@ async def react_agent_loop(
 
         # === 检查是否确认漏洞 ===
         if observation.vuln_confirmed:
+            # 修复(3.2): 注入 tool_verified 证据标记(供 graph 侧二次校验)
+            _finding = dict(observation.finding)
+            _finding.setdefault("evidence", {})
+            _finding["evidence"] = {**_finding["evidence"], "tool_verified": True}
             return ReactResult(
                 node_id=node.id,
                 status="finding",
                 steps=steps,
                 reward=1.0,
-                finding=observation.finding,
+                finding=_finding,
                 tool_results=all_tool_results,
                 new_facts=all_new_facts,
             )
