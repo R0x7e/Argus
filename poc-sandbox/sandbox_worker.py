@@ -75,8 +75,9 @@ _CURRENT_ALLOWED_HOSTS: list[str] = []
 def _host_allowed(host: str, allowed_hosts: list[str]) -> bool:
     """校验目标主机是否在白名单内。
 
-    - 域名白名单: 精确匹配(不支持子域名通配, 保守)
-    - IP 白名单: 解析 host 后与白名单 IP 比较
+    - 域名白名单: 精确匹配, 且域名解析出的全部 IP 也视为允许
+      (requests/urllib3 会先解析域名再以 IP 发起连接, 仅域名匹配会被绕过)
+    - IP 白名单: 与 host 的解析结果比对(IPv4/IPv6)
     - 白名单为空: 不限制(向后兼容)
     """
     if not allowed_hosts:
@@ -84,22 +85,40 @@ def _host_allowed(host: str, allowed_hosts: list[str]) -> bool:
     host = (host or "").strip()
     if not host:
         return False
+
+    # 直接精确匹配(域名或 IP 字面)
+    if host in allowed_hosts:
+        return True
+
+    # 构建白名单允许的 IP 集合: 白名单项为域名时解析其全部地址
+    allowed_ips: set[str] = set()
     for a in allowed_hosts:
         a = (a or "").strip()
         if not a:
             continue
-        if host == a:
-            return True
-        # IP 形式白名单(IPv4/域名解析结果比对)
         if a.replace(".", "").isdigit() or ":" in a:
-            try:
-                _addrs = _real_socket.getaddrinfo(host, None, _real_socket.AF_INET)
-                for _fam, _typ, _pro, _cn, _sa in _addrs:
-                    if _sa and _sa[0] == a:
-                        return True
-            except Exception:
-                continue
-    return False
+            # 白名单项本身是 IP
+            allowed_ips.add(a)
+            continue
+        # 白名单项是域名 → 解析其全部 IP(IPv4+IPv6)加入允许集合
+        try:
+            for _fam, _typ, _pro, _cn, _sa in _real_socket.getaddrinfo(a, None):
+                if _sa:
+                    allowed_ips.add(_sa[0])
+        except Exception:
+            continue
+
+    # 解析目标 host 的全部地址并与允许集合比对
+    target_ips = {host}  # host 本身可能是 IP 字面
+    if not host.replace(".", "").isdigit() and ":" not in host:
+        try:
+            for _fam, _typ, _pro, _cn, _sa in _real_socket.getaddrinfo(host, None):
+                if _sa:
+                    target_ips.add(_sa[0])
+        except Exception:
+            pass
+
+    return bool(target_ips & allowed_ips)
 
 
 class _RestrictedSocket:
@@ -200,6 +219,16 @@ def _run_poc_in_proc(code: str, target_host: str, allowed_hosts: list[str],
     # 修复(6.1): 设置本次 PoC 的网络白名单(受限 socket 包装读取)
     global _CURRENT_ALLOWED_HOSTS
     _CURRENT_ALLOWED_HOSTS = allowed_hosts or [target_host]
+
+    # 修复(6.1)加强: 进程级替换 sys.modules["socket"]。
+    # 仅替换 _safe_import 钩子会被绕过 — requests/urllib3/http.client 等库
+    # 在模块加载时以原始 import 机制获取 socket, 不受 RestrictedPython 钩子约束,
+    # 实测 requests 可绕过白名单。替换 sys.modules 后库内部的 socket 使用
+    # 也走受限包装(connect 强制白名单校验)。
+    # 安全说明: Linux 上 multiprocessing 使用 AF_UNIX pipe(非 TCP create_connection),
+    # 且 Queue 的 fd 由父进程创建后继承, 替换不影响本进程与父进程的 IPC。
+    import sys as _sys
+    _sys.modules["socket"] = _restricted_socket_module
 
     try:
         result = compile_restricted(code, filename="<poc>", mode="exec")
