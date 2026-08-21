@@ -119,6 +119,16 @@ export default function TaskMonitorPage() {
         </div>
       </div>
 
+      {/* 任务失败原因展示 — error_info 由后端 transition_status 落库 */}
+      {task.status === "failed" && task.error_info?.message && (
+        <div className="mb-4 rounded-md border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-300">
+          <strong className="mr-1">任务执行失败：</strong>
+          {typeof task.error_info.message === "string"
+            ? task.error_info.message
+            : JSON.stringify(task.error_info.message)}
+        </div>
+      )}
+
       {/* Tab 导航 */}
       <div className="mb-4 flex items-center gap-1 border-b border-argus-border/50 overflow-x-auto">
         {tabs.map((tab) => (
