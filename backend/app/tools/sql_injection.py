@@ -108,6 +108,10 @@ class SQLInjectionTool(BaseTool):
     description = "SQL 注入检测 - 使用安全探测方式检测 SQL 注入漏洞"
     risk_level = RiskLevel.L1
 
+    # 修复(C2): 错误型检测的基线状态(单次工具调用内缓存, 避免每载荷重复基线请求)
+    _error_baseline_checked: bool = False
+    _error_baseline_hit: bool = False
+
     def get_schema(self) -> dict:
         """返回 SQL 注入检测工具的参数 JSON Schema"""
         return {
@@ -285,6 +289,30 @@ class SQLInjectionTool(BaseTool):
                 )
                 response_text = response.text.lower()
 
+                # 修复(C2): 基线对比 — 先发送无害值(如 "1")检测页面是否
+                # 自带 SQL 错误关键词(如页脚 "Powered by PostgreSQL"、
+                # JS 报错文本)。基线已命中时拒绝判定, 消除系统性误报。
+                if not self._error_baseline_checked:
+                    try:
+                        baseline_resp = await self._send_request(
+                            client, url, param, "1", method, headers, form_fields=form_fields
+                        )
+                        baseline_text = baseline_resp.text.lower()
+                        self._error_baseline_hit = any(
+                            p in baseline_text for p in SQL_ERROR_PATTERNS
+                        )
+                        if self._error_baseline_hit:
+                            logger.debug(
+                                "错误型检测跳过: 基线响应已含 SQL 错误关键词(url=%s)", url,
+                            )
+                    except Exception:
+                        pass
+                    self._error_baseline_checked = True
+
+                # 基线自带关键词 → 页面本身含错误文本, 不判定注入
+                if self._error_baseline_hit:
+                    break
+
                 # 检查响应中是否包含 SQL 错误模式
                 for pattern in SQL_ERROR_PATTERNS:
                     if pattern in response_text:
@@ -337,19 +365,23 @@ class SQLInjectionTool(BaseTool):
         """
         for db_type, payloads in TIME_BASED_PAYLOADS.items():
             try:
-                # 发送基线请求（SLEEP(0)）
-                start = time.monotonic()
-                await self._send_request(
-                    client, url, param, payloads["baseline"], method, headers, form_fields=form_fields
-                )
-                baseline_ms = int((time.monotonic() - start) * 1000)
+                # 修复(C1): 三次采样取中位数 — 原实现各测一次, 网络抖动
+                # 会造成双向误判(SLEEP(3) 与 2000ms 阈值 margin 仅 1s)。
+                # 中位数抗抖动, 判定阈值保持不变。
+                async def _sample(payload_value: str) -> int:
+                    times = []
+                    for _ in range(3):
+                        start = time.monotonic()
+                        await self._send_request(
+                            client, url, param, payload_value, method, headers,
+                            form_fields=form_fields,
+                        )
+                        times.append(int((time.monotonic() - start) * 1000))
+                    times.sort()
+                    return times[len(times) // 2]
 
-                # 发送注入请求（SLEEP(3)）
-                start = time.monotonic()
-                await self._send_request(
-                    client, url, param, payloads["inject"], method, headers, form_fields=form_fields
-                )
-                inject_ms = int((time.monotonic() - start) * 1000)
+                baseline_ms = await _sample(payloads["baseline"])
+                inject_ms = await _sample(payloads["inject"])
 
                 # 判断时间差异是否显著（注入耗时比基线多 2000ms 以上）
                 time_diff = inject_ms - baseline_ms
@@ -503,6 +535,17 @@ class SQLInjectionTool(BaseTool):
         """
         if method == "GET":
             # GET 请求：参数拼接到 URL
+            # 修复(C3): URL 已含同名参数时替换而非追加 — Flask/Werkzeug 等
+            # request.args.get 取第一个值, 追加的 payload 不生效导致假阴性。
+            if "=" in url and "?" in url:
+                from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+                _parts = urlsplit(url)
+                _qs = dict(parse_qsl(_parts.query, keep_blank_values=True))
+                if param in _qs:
+                    _qs[param] = value
+                    full_url = urlunsplit((_parts.scheme, _parts.netloc, _parts.path,
+                                           urlencode(_qs), _parts.fragment))
+                    return await client.get(full_url, headers=headers)
             separator = "&" if "?" in url else "?"
             full_url = f"{url}{separator}{param}={value}"
             return await client.get(full_url, headers=headers)

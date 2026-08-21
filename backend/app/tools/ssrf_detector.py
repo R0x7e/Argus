@@ -34,6 +34,9 @@ INTERNAL_URLS = [
 ]
 
 # SSRF 响应中的可疑关键词（表明成功访问了内部资源）
+# 修复(C5): 去除 localhost/127.0.0.1/private/internal 等泛词 —
+# 页面本身常含这些字样(JS 调试、说明文档), 无基线对比时系统性误报。
+# 仅保留高特异性指标; 且检测时要求"注入响应出现而基线响应未出现"。
 SSRF_INDICATORS = [
     "ami-id",                    # AWS 元数据
     "instance-id",               # AWS 元数据
@@ -41,11 +44,12 @@ SSRF_INDICATORS = [
     "meta-data",                 # 云服务元数据
     "computeMetadata",           # GCP 元数据
     "root:x:0:0",               # /etc/passwd 内容
-    "localhost",                 # 内网访问标志
-    "127.0.0.1",                # 回环地址
-    "internal server",           # 内部服务器标志
-    "private",                   # 私有网络标志
 ]
+
+# 修复(C4): 时间型盲 SSRF 探测目标 — 服务端若发起内网请求且该地址无服务,
+# 会因连接超时/重置产生显著延迟(与基线对比)。
+TIME_PROBE_URL = "http://127.0.0.1:9/nonexistent-ssrf-probe"  # port 9 (discard) 通常快速拒绝
+TIME_PROBE_THRESHOLD_MS = 2000
 
 
 class SSRFDetectorTool(BaseTool):
@@ -113,6 +117,8 @@ class SSRFDetectorTool(BaseTool):
         param = params.get("param", "")
         method = params.get("method", "GET").upper()
         callback_url = params.get("callback_url", "")
+        # 修复(C5): 支持认证头(此前 _send_request 无 headers 参数, 认证端点无法测试)
+        headers = params.get("headers", {}) or {}
 
         # 参数校验
         if not url:
@@ -133,13 +139,18 @@ class SSRFDetectorTool(BaseTool):
                 follow_redirects=True,
             ) as client:
 
-                # 获取基线响应（使用合法外部 URL）
-                baseline_value = "https://www.example.com"
+                # 修复(C5): 基线改用无害外部地址(与目标请求同构),
+                # 并记录基线响应时间(供 C4 时间型盲探测对比)。
+                baseline_value = "http://example.com"
                 baseline_response = await self._send_request(
-                    client, url, param, baseline_value, method
+                    client, url, param, baseline_value, method, headers=headers
                 )
                 baseline_text = baseline_response.text if baseline_response else ""
                 baseline_status = baseline_response.status_code if baseline_response else 0
+                baseline_elapsed_ms = int(
+                    (baseline_response.elapsed.total_seconds() * 1000)
+                    if baseline_response else 0
+                )
 
                 # 构建测试 URL 列表
                 test_urls = list(INTERNAL_URLS)
@@ -150,7 +161,7 @@ class SSRFDetectorTool(BaseTool):
                 for internal_url in test_urls:
                     try:
                         inject_response = await self._send_request(
-                            client, url, param, internal_url, method
+                            client, url, param, internal_url, method, headers=headers
                         )
 
                         if inject_response is None:
@@ -159,7 +170,7 @@ class SSRFDetectorTool(BaseTool):
                         inject_text = inject_response.text
                         inject_status = inject_response.status_code
 
-                        # 分析响应差异
+                        # 分析响应差异(关键词判定含基线排除)
                         is_vulnerable, diff_info = self._analyze_response(
                             baseline_text, baseline_status,
                             inject_text, inject_status,
@@ -189,6 +200,27 @@ class SSRFDetectorTool(BaseTool):
                         )
                         continue
 
+                # 修复(C4): 时间型盲 SSRF 弱信号检测 — 服务端若执行了
+                # SSRF 请求(即使响应不回流), 探测内网不可达地址会产生
+                # 显著延迟。此为弱信号(不自动确认), 供上层/人工参考。
+                weak_signal = False
+                try:
+                    _t_start = time.monotonic()
+                    time_probe_resp = await self._send_request(
+                        client, url, param, TIME_PROBE_URL, method, headers=headers
+                    )
+                    _t_elapsed = int((time.monotonic() - _t_start) * 1000)
+                    if time_probe_resp is not None:
+                        _t_elapsed = int(time_probe_resp.elapsed.total_seconds() * 1000)
+                    if baseline_elapsed_ms > 0 and (_t_elapsed - baseline_elapsed_ms) > TIME_PROBE_THRESHOLD_MS:
+                        weak_signal = True
+                        logger.info(
+                            "SSRF 时间型弱信号: url=%s, param=%s, 延迟 %dms(基线 %dms)",
+                            url, param, _t_elapsed, baseline_elapsed_ms,
+                        )
+                except Exception as e:
+                    logger.debug("SSRF 时间型探测失败: %s", str(e))
+
                 # 未发现漏洞
                 return {
                     "success": True,
@@ -196,6 +228,8 @@ class SSRFDetectorTool(BaseTool):
                     "evidence": {
                         "response_diff": "",
                         "internal_url_tested": "",
+                        "time_based_weak_signal": weak_signal,
+                        "baseline_time_ms": baseline_elapsed_ms,
                     },
                     "payload_used": "",
                 }
@@ -213,9 +247,12 @@ class SSRFDetectorTool(BaseTool):
         param: str,
         value: str,
         method: str,
+        headers: dict | None = None,
     ) -> httpx.Response | None:
         """
         发送带有注入参数的 HTTP 请求
+
+        修复(C5): 支持认证头(认证端点可测试)。
 
         Args:
             client: HTTP 客户端
@@ -223,18 +260,20 @@ class SSRFDetectorTool(BaseTool):
             param: 参数名
             value: 参数值（注入的内网地址）
             method: HTTP 方法
+            headers: 附加请求头(可选, 如 Authorization)
 
         Returns:
             HTTP 响应对象，失败时返回 None
         """
         try:
+            _headers = headers or {}
             if method == "GET":
                 separator = "&" if "?" in url else "?"
                 full_url = f"{url}{separator}{param}={value}"
-                return await client.get(full_url)
+                return await client.get(full_url, headers=_headers)
             else:
                 data = {param: value}
-                return await client.post(url, data=data)
+                return await client.post(url, data=data, headers=_headers)
         except Exception:
             return None
 

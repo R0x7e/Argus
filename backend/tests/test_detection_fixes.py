@@ -235,3 +235,67 @@ class TestIdorInvalidBaseline:
         obs = asyncio.run(self._run(invalid_status=404, valid_statuses=[200]))
         assert obs.vuln_confirmed
         assert obs.finding["type"] == "idor"
+
+# ═══════════════════════════════════════════════════════════
+# 批次 C: 中危检测工具修复的单元测试
+# ═══════════════════════════════════════════════════════════
+
+class TestXssEscapedExclusion:
+    """C10: XSS payload 被转义时不得确认"""
+
+    def test_escaped_payload_not_confirmed(self):
+        """payload 未原样出现且响应含实体编码 → 不确认"""
+        from app.agents.lats.signal_detector import detect_signals
+        body = '<p>&lt;script&gt;alert(1)&lt;/script&gt;</p>'
+        matches = detect_signals(body, "xss", payload_sent="<script>alert(1)</script>")
+        assert matches == []
+
+    def test_raw_reflection_confirmed(self):
+        """payload 原样反射 → 确认(不被转义排除误伤)"""
+        from app.agents.lats.signal_detector import detect_signals
+        body = '<input value=""><script>alert(1)</script>">'
+        assert detect_signals(body, "xss", payload_sent="<script>alert(1)</script>")
+
+    def test_page_own_keyword_without_payload(self):
+        """页面自带 XSS 字样但无 payload → 原有 output 关键词逻辑不受影响"""
+        from app.agents.lats.signal_detector import detect_signals
+        body = 'document.write("<script>alert(2)</script>") 文档示例'
+        # 无 payload_sent 时不走转义排除
+        assert detect_signals(body, "xss")  # output 关键词命中
+
+
+class TestForgeTokenWeakSecret:
+    """C9: HS256 弱密钥爆破生成有效 JWT 结构"""
+
+    def test_hs256_token_structure(self):
+        import asyncio
+        from unittest.mock import AsyncMock
+        from app.agents.lats.actions import _execute_forge_token
+        from app.tools.base import ExecutionContext
+
+        captured = {}
+
+        class _FakeTool:
+            async def execute(self, params, context):
+                captured["token"] = params.get("headers", {}).get("Authorization", "")
+                return {"status_code": 200, "body": "<div>admin panel</div>" * 10}
+
+        registry = {"http_request": _FakeTool()}
+        ctx = ExecutionContext(task_id="t1", target_host="example.com")
+        obs = asyncio.run(_execute_forge_token(
+            {"url": "http://example.com/admin", "technique": "weak_secret"}, ctx, registry))
+        assert obs.vuln_confirmed
+        token = captured.get("token", "")
+        # Bearer 后应为三段 JWT
+        parts = token.replace("Bearer ", "").split(".")
+        assert len(parts) == 3 and all(parts)
+
+
+class TestSstiBaselineKeywords:
+    """C2: 错误型检测基线关键词排除(经 SQL_ERROR_PATTERNS 基线逻辑)"""
+
+    def test_error_baseline_attributes(self):
+        from app.tools.sql_injection import SQLInjectionTool
+        tool = SQLInjectionTool()
+        assert tool._error_baseline_checked is False
+        assert tool._error_baseline_hit is False

@@ -96,6 +96,18 @@ def detect_signals(
             ))
             return matches
 
+    # 修复(C10): XSS 转义排除 — 若 payload 未原样出现在响应, 而响应中出现
+    # HTML 实体/URL 编码特征(&lt; &gt; &quot; &# %3c 等), 说明输入被转义,
+    # 输出型关键词(如 <script>alert() 字面串)可能来自页面自身而非反射 —
+    # 降级为不确认(由反射判定分支处理), 消除转义页面的误报。
+    if vuln_type == "xss" and payload_sent:
+        _raw_reflected = payload_sent.strip()
+        _escaped_markers = ("&lt;", "&gt;", "&quot;", "&#", "%3c", "%3e", "&amp;lt;")
+        if _raw_reflected and _raw_reflected not in body and any(
+            e in body_lower for e in _escaped_markers
+        ):
+            return []
+
     # 2. 输出回显关键词（RCE uid= / LFI root: / XSS 标签等）→ confirmed
     for kw in detectors.get("output_keywords", []) or []:
         if kw in body_lower:
