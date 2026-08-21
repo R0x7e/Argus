@@ -1547,11 +1547,14 @@ async def lats_react_execute_node(state: dict) -> dict:
                 "type": finding.type, "severity": finding.severity,
                 "endpoint": node.state.current_endpoint,
                 "param": node.state.current_param, "steps": len(result.steps),
+                # 修复(LD4): hypothesis_id 与落库一致(节点 id), 前端可关联
+                "hypothesis_id": str(finding.hypothesis_id) if finding.hypothesis_id else None,
             })
             events.append({
                 "id": str(uuid.uuid4()), "agent": "lats_react", "type": "finding_confirmed",
                 "timestamp": datetime.now(timezone.utc).isoformat(),
-                "data": {"type": finding.type, "severity": finding.severity},
+                "data": {"type": finding.type, "severity": finding.severity,
+                         "hypothesis_id": str(finding.hypothesis_id) if finding.hypothesis_id else None},
             })
 
         elif result.status in ("exhausted", "backtrack"):

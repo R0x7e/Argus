@@ -74,7 +74,10 @@ class AgentRunner:
             mode: 执行模式 - "lats" (LATS+ReAct 搜索架构) 或 "pipeline" (旧版固定管线)
         """
         # v6: 从 task_config 深层兜底读取 max_iterations
-        if max_iterations <= 8:
+        # 修复(LD2): 兜底读取改为"仅当 API 未提供(<=0)时"读任务配置 —
+        # 原逻辑在 max_iterations<=8 时用 config 覆盖 API 显式传入值,
+        # 用户设 5 会被 config 里的值覆盖, 语义混乱。
+        if not max_iterations or max_iterations <= 0:
             nested = task_config.get("config", {}).get("max_iterations", 0)
             if nested > max_iterations:
                 max_iterations = nested
@@ -98,6 +101,22 @@ class AgentRunner:
         # 中途失败/超时/终止不再丢失已确认漏洞
         from app.agents.lats.graph import register_finding_sink
         register_finding_sink(task_id, self._make_finding_sink(task_id))
+
+        # 修复(LD6): AgentExecution 启动记录 — 原表只有失败同步无创建逻辑
+        # (死功能)。启动时插入 running 记录, 失败同步逻辑按 status=running
+        # 更新保持兼容。记录失败不阻塞任务启动。
+        try:
+            from app.models.agent_execution import AgentExecution
+            async with self._session_factory() as db:
+                db.add(AgentExecution(
+                    task_id=task_uuid,
+                    agent="lats",
+                    status="running",
+                    started_at=datetime.now(timezone.utc),
+                ))
+                await db.commit()
+        except Exception:
+            logger.warning("agent_execution_create_failed", task_id=task_id)
 
         # 创建后台任务
         task = asyncio.create_task(
@@ -201,7 +220,10 @@ class AgentRunner:
                 from app.agents.lats.graph import build_lats_graph, create_lats_initial_state
                 graph = build_lats_graph()
                 # v4-fix: 确保 max_iterations 正确传递, 默认不低于 10
-                effective_max = max(max_iterations, 10) if max_iterations else 15
+                # 修复(LD2): 尊重用户配置的 max_iterations — 原实现 max(配置,10) 强制放大,
+                # 用户设 2 实际跑 10 轮(时间/预算与预期严重不符)。
+                # 仅当未配置(<=0)时使用默认 15。
+                effective_max = max_iterations if max_iterations and max_iterations > 0 else 15
                 logger.info("lats_graph_start", task_id=task_id, max_iterations=max_iterations,
                             effective_max=effective_max, task_config_keys=list(task_config.keys())[:10])
                 initial_state = create_lats_initial_state(task_id, task_config, max_cycles=effective_max)
@@ -236,6 +258,9 @@ class AgentRunner:
             # 连带回滚已确认的漏洞数据。
             bb = result.get("blackboard")
             findings_count = len(bb.findings) if bb else 0
+            # 修复(LD3): 统计落库失败数 — 原实现失败仅记日志后任务仍标记
+            # done, 失败不可见。失败数写入 progress 与完成事件。
+            persist_failures = 0
             async with self._session_factory() as db:
                 # 保存漏洞发现到 findings 表
                 if bb and bb.findings:
@@ -272,8 +297,12 @@ class AgentRunner:
                                 payload=safe_payload,
                                 reproduction_steps=safe_steps,
                                 evidence=safe_evidence,
+                                # 修复(LD4): 已验证漏洞落库状态为 verified(前端可见)
+                                verified=bool(getattr(f, "verified", False))
+                                or bool((getattr(f, "evidence", {}) or {}).get("tool_verified")),
                             )
                         except Exception as e:
+                            persist_failures += 1  # 修复(LD3): 失败计数
                             logger.error("finding_persist_failed", task_id=task_id, error=str(e))
 
                 # 保存报告
@@ -304,6 +333,8 @@ class AgentRunner:
                     "findings_count": findings_count,
                     "iterations": iterations,
                     "mode": mode,
+                    # 修复(LD3): 落库失败数可见
+                    "persist_failures": persist_failures,
                 }
 
                 # 发射任务完成事件
@@ -317,6 +348,7 @@ class AgentRunner:
                         "findings_count": findings_count,
                         "iterations": iterations,
                         "mode": mode,
+                        "persist_failures": persist_failures,
                     },
                 )
                 await db.commit()
@@ -464,6 +496,9 @@ class AgentRunner:
                         payload=safe_payload,
                         reproduction_steps=safe_steps,
                         evidence=safe_evidence,
+                        # 修复(LD4): 已验证漏洞落库状态为 verified(前端可见)
+                        verified=bool(getattr(finding, "verified", False))
+                        or bool((getattr(finding, "evidence", {}) or {}).get("tool_verified")),
                     )
                     await db.commit()
                     logger.info("finding_sink_persisted", task_id=task_id,

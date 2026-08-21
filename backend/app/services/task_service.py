@@ -20,7 +20,9 @@ from app.schemas.task import TaskCreate, TaskListFilter, TaskUpdate
 # 修复(4.1): paused 增加 failed(暂停中任务崩溃可转失败, 避免永久卡死);
 # transition_status 幂等化(见下), 允许 terminated 重复转换(terminate 竞态)。
 VALID_TRANSITIONS: dict[str, set[str]] = {
-    "created": {"running"},
+    # 修复(LD1): created 增加 terminated/failed — 未启动任务可直接终止/
+    # 标记失败(此前只能删除, terminate 返回 409)。
+    "created": {"running", "terminated", "failed"},
     "running": {"paused", "done", "failed", "partial_done", "terminated"},
     "paused": {"running", "terminated", "failed"},
     "failed": {"running", "terminated"},

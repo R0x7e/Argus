@@ -134,7 +134,12 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         """对 /api/v1/auth/ 路径应用速率限制"""
         path = request.url.path
         if path.startswith("/api/v1/auth/") and request.method == "POST":
-            client_ip = request.client.host if request.client else "unknown"
+            # 修复(LD7): 反代场景取 X-Forwarded-For 首值(受信任反代), 
+            # 原实现按直连 IP 限流, 反代后所有用户共享同一桶, 单人打满即全局锁死。
+            client_ip = (
+                request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+                or (request.client.host if request.client else "unknown")
+            )
             now = time.monotonic()
 
             # 清除过期记录

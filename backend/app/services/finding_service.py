@@ -50,11 +50,13 @@ class FindingService:
         payload: Optional[str] = None,
         reproduction_steps: Optional[dict] = None,
         evidence: Optional[dict] = None,
+        verified: bool = False,  # 修复(LD4): 已验证的漏洞落库为 verified 而非 draft
     ) -> Finding:
         """
         创建漏洞发现记录
 
         记录 Agent 在扫描过程中发现的漏洞，关联到指定任务和假设。
+        verified=True 表示经过工具证据确认(3.2 门禁), 落库状态为 verified。
         """
         finding = Finding(
             task_id=task_id,
@@ -67,7 +69,7 @@ class FindingService:
             payload=payload,
             reproduction_steps=reproduction_steps,
             evidence=evidence,
-            status="draft",
+            status="verified" if verified else "draft",
         )
         self.db.add(finding)
         await self.db.flush()

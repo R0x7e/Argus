@@ -120,7 +120,8 @@ async def login(
         max_age=settings.JWT_EXPIRE_MINUTES * 60,
         httponly=True,
         samesite="lax",
-        secure=False,  # 开发环境 HTTP；生产环境应改为 True
+        # 修复(LD7): secure 配置化(生产 HTTPS 通过 COOKIE_SECURE=True 开启)
+        secure=settings.COOKIE_SECURE,
         path="/",
     )
 

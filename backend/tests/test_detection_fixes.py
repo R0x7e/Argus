@@ -299,3 +299,70 @@ class TestSstiBaselineKeywords:
         tool = SQLInjectionTool()
         assert tool._error_baseline_checked is False
         assert tool._error_baseline_hit is False
+
+
+# ═══════════════════════════════════════════════════════════
+# 批次 LB/LC/LD: 低危修复的单元测试
+# ═══════════════════════════════════════════════════════════
+
+class TestFindingRewardGrading:
+    """LB3: finding 奖励按严重度分级"""
+
+    def test_grading_map(self):
+        from app.agents.lats.react_executor import _finding_reward
+        assert _finding_reward({"severity": "critical"}) == 1.0
+        assert _finding_reward({"severity": "high"}) == 0.9
+        assert _finding_reward({"severity": "medium"}) == 0.7
+        assert _finding_reward({"severity": "low"}) == 0.5
+        assert _finding_reward({"severity": "info"}) == 0.4
+
+    def test_default_medium(self):
+        from app.agents.lats.react_executor import _finding_reward
+        assert _finding_reward({"severity": "unknown"}) == 0.7
+        assert _finding_reward(None) == 0.7
+
+
+class TestActionTypeMetadata:
+    """LB1: 元数据动作枚举声明"""
+
+    def test_metadata_actions(self):
+        from app.agents.lats.actions import ActionType
+        assert ActionType.EXPLORE_DEPTH.value == "explore_depth"
+        assert ActionType.RESCUE_RESEED.value == "rescue_reseed"
+        assert ActionType.HDE_SELECT.value == "hde_select"
+
+    def test_unknown_action_returns_observation(self):
+        import asyncio
+        from app.agents.lats.actions import execute_action
+        from app.tools.base import ExecutionContext
+        ctx = ExecutionContext(task_id="t1", target_host="example.com")
+        obs = asyncio.run(execute_action("totally_unknown_action", {}, ctx, None))
+        assert obs.success is False
+        assert "未知动作" in obs.summary
+
+
+class TestFormRegexBroadened:
+    """LA2: 表单正则支持无引号 name 与 button"""
+
+    def test_unquoted_name(self):
+        from app.agents.lats.param_fuzzer import extract_params_from_html
+        html = '<form><input type="text" name=user><button name=submit>Go</button></form>'
+        params = extract_params_from_html(html)
+        names = [p["name"] for p in params]
+        assert "user" in names
+
+    def test_quoted_name_still_works(self):
+        from app.agents.lats.param_fuzzer import extract_params_from_html
+        html = '<form><input type="text" name="q"><textarea name="msg"></textarea></form>'
+        params = extract_params_from_html(html)
+        names = [p["name"] for p in params]
+        assert "q" in names and "msg" in names
+
+
+class TestTaskCreatedTerminable:
+    """LD1: created 任务可终止"""
+
+    def test_valid_transitions(self):
+        from app.services.task_service import VALID_TRANSITIONS
+        assert "terminated" in VALID_TRANSITIONS["created"]
+        assert "failed" in VALID_TRANSITIONS["created"]

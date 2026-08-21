@@ -25,19 +25,25 @@ def extract_params_from_html(html: str) -> list[dict]:
     """
     params = []
 
-    # <input name="xxx" type="yyy">
-    for m in re.finditer(r'<input[^>]*name=["\']?(\w+)["\']?[^>]*type=["\']?(\w+)["\']?', html, re.I):
-        params.append({"name": m.group(1), "source": "input_tag", "type_hint": m.group(2).lower()})
+    # 修复(LA2 统一): 表单字段提取 — 与 orchestrator/page_content_extractor
+    # 一致的模式: 引号/无引号 name、属性任意顺序、支持 button。
+    # 原实现要求 name 后紧跟 type(input), 属性顺序倒置时漏匹配。
+    _FIELD_RE = re.compile(
+        r'<(?:input|textarea|select|button)\b[^>]*\bname=(?:"([^"]*)"|\'([^\']*)\'|([^\s>/]+))',
+        re.I,
+    )
+    _TYPE_RE = re.compile(r'\btype=(?:"([^"]*)"|\'([^\']*)\'|([^\s>/]+))', re.I)
 
-    # <textarea name="xxx">
-    for m in re.finditer(r'<textarea[^>]*name=["\']?(\w+)["\']?', html, re.I):
-        params.append({"name": m.group(1), "source": "textarea", "type_hint": "text"})
-
-    # <select name="xxx">
-    for m in re.finditer(r'<select[^>]*name=["\']?(\w+)["\']?', html, re.I):
-        params.append({"name": m.group(1), "source": "select", "type_hint": "select"})
-
-    # <button name="xxx">
+    for m in _FIELD_RE.finditer(html):
+        name = m.group(1) or m.group(2) or m.group(3)
+        if not name:
+            continue
+        tag_match = re.search(r'<\w+', m.group(0), re.I)
+        tag = tag_match.group(0)[1:].lower() if tag_match else "input"
+        type_m = _TYPE_RE.search(m.group(0))
+        type_hint = (type_m.group(1) or type_m.group(2) or type_m.group(3) or "text").lower() if type_m else "text"
+        source = tag if tag in ("input", "textarea", "select", "button") else "input"
+        params.append({"name": name, "source": source, "type_hint": type_hint})
     for m in re.finditer(r'<button[^>]*name=["\']?(\w+)["\']?', html, re.I):
         params.append({"name": m.group(1), "source": "button", "type_hint": "submit"})
 

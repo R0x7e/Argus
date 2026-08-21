@@ -37,7 +37,15 @@ async def _ensure_default_admin() -> None:
     from app.core.security import hash_password
     from app.models.user import User
 
-    admin_password = os.environ.get("ADMIN_PASSWORD", "argus123")
+    # 修复(LD7): 非 DEBUG 模式必须显式配置 ADMIN_PASSWORD —
+    # 原实现默认 argus123 硬编码, 生产环境直接可登录。
+    admin_password = os.environ.get("ADMIN_PASSWORD", "")
+    if not admin_password and not get_settings().DEBUG:
+        raise RuntimeError(
+            "非 DEBUG 模式必须设置 ADMIN_PASSWORD 环境变量(默认密码 argus123 仅限开发)"
+        )
+    if not admin_password:
+        admin_password = "argus123"
 
     async with async_session_factory() as db:
         result = await db.execute(select(User).where(User.username == "admin"))
@@ -106,8 +114,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # 初始化 Playwright 浏览器
     try:
         from app.core.playwright_manager import init_playwright
-        proxy_url = settings.MITMPROXY_URL.replace("http://", "")
-        await init_playwright(proxy_url=f"http://{proxy_url}")
+        # 修复(LD7): 直接解析 MITMPROXY_URL 拼 http://host:port —
+        # 原实现 replace("http://","") 对 https:// 前缀会得到畸形地址
+        from urllib.parse import urlparse as _up
+        _mp = _up(settings.MITMPROXY_URL)
+        proxy_url = f"http://{_mp.hostname}:{_mp.port or 8080}"
+        await init_playwright(proxy_url=proxy_url)
         logger.info("Playwright 浏览器已初始化")
     except Exception as e:
         logger.warning(f"Playwright 初始化失败（浏览器工具不可用）: {e}")

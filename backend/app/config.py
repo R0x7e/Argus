@@ -85,6 +85,9 @@ class Settings(BaseSettings):
     # LLM 挂起会拖死整个任务直到全局超时
     LLM_TIMEOUT_SECONDS: int = 30
 
+    # 修复(LD7): Cookie secure 标志(生产 HTTPS 环境应设 True)
+    COOKIE_SECURE: bool = False
+
     @model_validator(mode="after")
     def validate_security_settings(self) -> "Settings":
         """启动时校验安全配置，非 DEBUG 模式下拒绝使用不安全的默认值"""
