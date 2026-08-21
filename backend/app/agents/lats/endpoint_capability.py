@@ -195,8 +195,13 @@ def _classify_accessibility(status: int) -> str:
         return "not_found"
     if status >= 500:
         return "server_error"
+    # 修复(1.2): status=0 是"未探测", 不是"探测失败(超时)"。
+    # 原实现返回 "timeout" → _compute_allowed_vuln_types 禁止一切类型,
+    # 导致 sync 能力模型被大量用于无 HTTP 数据的场景时(扩展引擎新端点、
+    # 树初始化估值、fallback 分支)全部被击穿。异步探测的真实超时仍由
+    # 异常分支显式构造 accessibility="timeout", 不受影响。
     if status == 0:
-        return "timeout"
+        return "unknown"
     return "unknown"
 
 
@@ -212,6 +217,13 @@ def _compute_allowed_vuln_types(cap: EndpointCapability) -> list[str] | None:
     # 规则 1: forbidden/not_found/timeout → 禁止所有
     if cap.accessibility in ("forbidden", "not_found", "timeout"):
         return []
+
+    # 规则 1.5: unknown(未探测) → 全允许。
+    # 修复(1.2): sync 能力模型(status=0)此前被判 timeout 禁止一切类型,
+    # 导致扩展引擎新端点全丢/估值归零/fallback 分支全跳过。
+    # "未探测"不应禁止 — 放行后由 Level0 实际探测筛选(预算受 60 端点上限约束)。
+    if cap.accessibility == "unknown":
+        return None
 
     # 规则 2: 静态资源 → 禁止所有
     if cap.is_static_asset:
@@ -283,7 +295,7 @@ async def get_endpoint_capability(
     cap = EndpointCapability(path=path, full_url=full_url)
 
     try:
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, verify=False) as client:  # 修复(1.1): 关闭TLS校验, 与管线其他探测点一致
             start = _time.monotonic()
             resp = await client.get(full_url)
             elapsed_ms = int((_time.monotonic() - start) * 1000)

@@ -454,7 +454,7 @@ async def _run_reconnaissance(state: VulnHuntState) -> dict:
     # 来源 2: httpx 直连 (始终执行, 补充工具层可能遗漏的链接)
     try:
         import httpx
-        async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=15, follow_redirects=True, verify=False) as client:  # 修复(1.1): 关闭TLS校验
             resp = await client.get(target_url)
             if resp.status_code == 200:
                 if not body:
@@ -538,6 +538,9 @@ async def _run_reconnaissance(state: VulnHuntState) -> dict:
         "total_links": len(all_links),
         "forms_count": len(all_forms),
         "params_count": len(all_params),
+        # 修复(1.3): 结构化爬取链接集合 — crawlergo/递归爬取发现的 URL 带 source 写入,
+        # 供攻击面构造器消费(此前 all_discovered_links 无任何消费方, 100% 丢包)
+        "crawled_urls": [],
     }
     recon_results["forms"] = all_forms
     recon_results["parameters"] = all_params
@@ -650,10 +653,12 @@ async def _run_reconnaissance(state: VulnHuntState) -> dict:
                     "links_count": len(page_links),
                     "forms_count": len(page_forms),
                 })
-                # 合并新发现的链接和参数
+                # 合并新发现的链接和参数 (修复1.3: 递归爬取链接也写入 crawled_urls)
+                crawled_urls = recon_results["homepage_info"].setdefault("crawled_urls", [])
                 for link in page_links:
                     if link not in all_links:
                         all_links.append(link)
+                        crawled_urls.append({"url": link, "source": "recursive_crawl"})
                 recon_results["forms"].extend(page_forms)
                 recon_results["parameters"].extend(page_params)
 
@@ -728,7 +733,8 @@ async def _run_reconnaissance(state: VulnHuntState) -> dict:
                 dc_urls = dc_result.get("urls", []) or []
                 dc_forms = dc_result.get("forms", []) or []
                 dc_params = dc_result.get("parameters", []) or []
-                # 合并 deep_crawl 发现的 URL
+                # 合并 deep_crawl 发现的 URL (修复1.3: 同时写入结构化 crawled_urls 供攻击面消费)
+                crawled_urls = recon_results["homepage_info"].setdefault("crawled_urls", [])
                 for u in dc_urls[:50]:
                     if isinstance(u, dict):
                         url_str = u.get("url", "")
@@ -738,6 +744,7 @@ async def _run_reconnaissance(state: VulnHuntState) -> dict:
                         url_str = ""
                     if url_str and url_str not in all_links:
                         all_links.append(url_str)
+                        crawled_urls.append({"url": url_str, "source": "crawlergo"})
                 # 合并表单
                 for fm in dc_forms[:20]:
                     if isinstance(fm, dict) and fm not in recon_results["forms"]:

@@ -176,6 +176,34 @@ async def build_attack_surface(
                     "params": [p.get("name", "")],
                 })
 
+    # ── 来源 5b (修复1.3): crawled_urls (crawlergo + 递归爬取的结构化链接) ──
+    # 此前 crawlergo 的全部 URL 发现 100% 从攻击面蒸发(all_discovered_links 无人消费)。
+    # 现在读取结构化 crawled_urls, 同 host 校验后并入攻击面。
+    from urllib.parse import urlparse as _urp
+    _tgt_netloc = _urp(target_url).netloc if target_url else ""
+    for cu in recon_results.get("homepage_info", {}).get("crawled_urls", [])[:40]:
+        cu_url = cu.get("url", "") if isinstance(cu, dict) else str(cu)
+        if not cu_url:
+            continue
+        # 同 host 校验: 仅保留目标站点链接, 丢弃 CDN/外链
+        if _tgt_netloc and cu_url.startswith("http"):
+            cu_netloc = _urp(cu_url).netloc
+            if cu_netloc != _tgt_netloc:
+                continue
+        # 标准化为路径(与来源 1 一致)
+        cu_path = cu_url
+        if cu_url.startswith("http"):
+            cu_path = _urp(cu_url).path or "/"
+        if not cu_path.startswith("/"):
+            continue
+        if cu_path not in [ep["path"] for ep in raw_endpoints]:
+            raw_endpoints.append({
+                "path": cu_path,
+                "source": cu.get("source", "crawlergo") if isinstance(cu, dict) else "crawlergo",
+                "priority": 0.55,
+                "params": [],
+            })
+
     # ── 来源 6: dir_scan 结果 (低优先级) ──
     for d in recon_results.get("directories", [])[:30]:
         path = d if isinstance(d, str) else d.get("path", "")

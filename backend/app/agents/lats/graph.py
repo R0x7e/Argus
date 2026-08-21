@@ -503,7 +503,7 @@ async def _prevalidate_endpoint(
         "is_config_path": _is_config_path(path),
     }
     try:
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, verify=False) as client:  # 修复(1.1): 关闭TLS校验
             import time as _time
             start = _time.monotonic()
             resp = await client.get(full_url)
