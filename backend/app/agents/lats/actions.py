@@ -455,6 +455,9 @@ def _detect_vuln_indicators(obs: Observation, payload: str, body: str, status: i
         obs.finding = {"type": "lfi", "evidence": "文件内容泄露", "payload": payload}
         obs.new_facts.append("LFI 确认: 系统文件内容出现在响应中")
         detected_type = "lfi"
+        # 修复(2.5): 确认后立即返回, 类型互斥 — 防止 /etc/passwd 的 root:x:0
+        # 继续落入 RCE 分支把 finding 覆盖为 critical RCE。
+        return obs
 
     # XSS (reflected)
     xss_indicators = ["<script>alert(", "onerror=alert(", "<svg/onload=", "ontoggle=alert(", "<img src=x onerror="]
@@ -464,19 +467,30 @@ def _detect_vuln_indicators(obs: Observation, payload: str, body: str, status: i
         obs.finding = {"type": "xss", "evidence": "XSS payload 反射", "payload": payload}
         obs.new_facts.append("XSS 确认: payload 在响应中原样执行")
         detected_type = "xss"
+        return obs  # 修复(2.5): 类型互斥
 
     # SSTI
-    if "49" in body and "{{7*7}}" not in body and "${7*7}" not in body and ("7*7" in payload or "config" in payload):
-        obs.vuln_confirmed = True
-        obs.severity = "high"
-        obs.finding = {"type": "ssti", "evidence": "模板表达式被执行", "payload": payload}
-        obs.new_facts.append("SSTI 确认: 表达式计算结果出现在响应中")
-        detected_type = "ssti"
+    # 修复(2.4): 原判据"body 含 49"导致任何含数字 49 的页面误报。
+    # 改为精确计算值回显判定: 解析 payload 中的乘法表达式 a*b,
+    # 仅当"计算结果出现在响应中"且"原始表达式未原样出现"时才确认。
+    # 特异性门槛: 计算结果须 ≥6 位(如 31337*31337=982009369), 短结果(如 7*7=49)
+    # 自然出现概率过高, 不判定 — 配合 payload 库的大数乘法探测串使用。
+    ssti_m = re.search(r"(\d+)\s*\*\s*(\d+)", payload) if payload else None
+    if ssti_m:
+        ssti_expected = str(int(ssti_m.group(1)) * int(ssti_m.group(2)))
+        if len(ssti_expected) >= 6 and ssti_expected in body and payload.strip() not in body:
+            obs.vuln_confirmed = True
+            obs.severity = "high"
+            obs.finding = {"type": "ssti", "evidence": f"模板表达式被计算并回显: {ssti_expected}", "payload": payload}
+            obs.new_facts.append("SSTI 确认: 模板表达式计算结果出现在响应中")
+            detected_type = "ssti"
+            return obs  # 修复(2.5): 类型互斥
     if "SECRET_KEY" in body or ("DEBUG" in body and "True" in body):
         obs.vuln_confirmed = True
         obs.severity = "high"
         obs.finding = {"type": "ssti", "evidence": "配置信息泄露", "payload": payload}
         detected_type = "ssti"
+        return obs  # 修复(2.5): 类型互斥
 
     # RCE (output-based)
     rce_indicators = ["uid=", "gid=", "www-data", "root:x:0"]
@@ -486,14 +500,19 @@ def _detect_vuln_indicators(obs: Observation, payload: str, body: str, status: i
         obs.finding = {"type": "rce", "evidence": "命令执行输出", "payload": payload}
         obs.new_facts.append("RCE 确认: 命令执行结果出现在响应中")
         detected_type = "rce"
+        return obs  # 修复(2.5): 类型互斥
 
     # v21-fix: RCE 时间盲注检测 — 对无回显的命令注入通过时间延迟确认
-    if not obs.vuln_confirmed and time_ms > 3000 and _has_sleep_payload(payload):
+    # 修复(2.3): 绝对耗时(time_ms>3000)会误报慢服务器, 改为与基线对比;
+    # 基线未测量(baseline_time_ms<=0)时不确认, 宁漏报不误报。
+    if (not obs.vuln_confirmed and baseline_time_ms > 0
+            and (time_ms - baseline_time_ms) > 3000 and _has_sleep_payload(payload)):
         obs.vuln_confirmed = True
         obs.severity = "critical"
         obs.finding = {"type": "rce", "evidence": f"命令执行时间延迟 {time_ms}ms", "payload": payload}
         obs.new_facts.append(f"RCE 确认 (time-based): 响应延迟 {time_ms}ms")
         detected_type = "rce"
+        return obs  # 修复(2.5): 类型互斥
 
     # SQL Injection (error-based)
     sqli_errors = ["sql syntax", "mysql_fetch", "unclosed quotation", "you have an error in your sql",
@@ -504,14 +523,18 @@ def _detect_vuln_indicators(obs: Observation, payload: str, body: str, status: i
         obs.finding = {"type": "sql_injection", "evidence": "SQL 错误信息", "payload": payload}
         obs.new_facts.append("SQLi 确认 (error-based): SQL 错误消息出现在响应中")
         detected_type = "sql_injection"
+        return obs  # 修复(2.5): 类型互斥
 
     # SQL Injection (time-based)
-    if time_ms > 3000 and ("sleep" in payload.lower() or "pg_sleep" in payload.lower() or "waitfor" in payload.lower()):
+    # 修复(2.3): 同 RCE 时间盲注 — 与基线对比, 基线缺失不确认
+    if (baseline_time_ms > 0 and (time_ms - baseline_time_ms) > 3000
+            and ("sleep" in payload.lower() or "pg_sleep" in payload.lower() or "waitfor" in payload.lower())):
         obs.vuln_confirmed = True
         obs.severity = "high"
         obs.finding = {"type": "sql_injection", "evidence": f"时间延迟 {time_ms}ms", "payload": payload}
         obs.new_facts.append(f"SQLi 确认 (time-based): 响应延迟 {time_ms}ms")
         detected_type = "sql_injection"
+        return obs  # 修复(2.5): 类型互斥
 
     # Open Redirect
     location = headers.get("location", "") or headers.get("Location", "")
@@ -520,6 +543,7 @@ def _detect_vuln_indicators(obs: Observation, payload: str, body: str, status: i
         obs.severity = "medium"
         obs.finding = {"type": "open_redirect", "evidence": f"重定向到 {location}", "payload": payload}
         detected_type = "open_redirect"
+        return obs  # 修复(2.5): 类型互斥
 
     # v21-fix: SSRF 确认 — 之前完全没有 SSRF 检测分支
     ssrf_indicators = ["root:", "/etc/passwd", "metadata", "169.254.169.254",
@@ -530,12 +554,14 @@ def _detect_vuln_indicators(obs: Observation, payload: str, body: str, status: i
         obs.finding = {"type": "ssrf", "evidence": "内网资源响应出现在body中", "payload": payload}
         obs.new_facts.append("SSRF 确认: 成功访问内网资源")
         detected_type = "ssrf"
+        return obs  # 修复(2.5): 类型互斥
     if not obs.vuln_confirmed and "file://" in payload and status == 200 and len(body) > 100:
         obs.vuln_confirmed = True
         obs.severity = "high"
         obs.finding = {"type": "ssrf", "evidence": "file:// 协议读取成功", "payload": payload}
         obs.new_facts.append("SSRF 确认: file://协议读取")
         detected_type = "ssrf"
+        return obs  # 修复(2.5): 类型互斥
 
     # Info Disclosure (v2: 基于实际敏感内容证据)
     _INFO_DISCLOSURE_STRONG = [
@@ -756,9 +782,16 @@ async def _execute_mutate(params: dict, context: ExecutionContext, registry) -> 
     tool = registry.get("payload_mutate")
     result = await tool.execute({"payload": original, "techniques": [technique]}, context)
 
+    # 修复(2.2): payload_mutator 返回 variants 为 dict 列表 [{"technique":..., "payload":...}],
+    # 原实现 str(dict) 得到 Python 字面量而非真实载荷, 导致 WAF 绕过链路注入垃圾串。
+    # 现在统一从 dict 提取 payload 字段; 兼容字符串变体。
     mutated_list = result.get("variants", [])
     if mutated_list:
-        mutated = mutated_list[0] if isinstance(mutated_list[0], str) else str(mutated_list[0])
+        first = mutated_list[0]
+        if isinstance(first, dict):
+            mutated = first.get("payload", "") or original
+        else:
+            mutated = str(first)
     else:
         mutated = original
 
@@ -1171,6 +1204,17 @@ async def _execute_idor(params: dict, context: ExecutionContext, registry) -> Ob
     tool = registry.get("http_request")
     responses = []
 
+    # 修复(2.10): 无认证遍历公开资源即误报 — 增加"无效 id 基线"。
+    # 若无效 id(不可能存在的资源标识)也返回 200 且内容正常,
+    # 说明资源本身公开可访问, 非 IDOR(不需要授权)。
+    # 仅当无效 id 被拒绝(403/404/错误)而有效 id 返回不同数据时才确认。
+    invalid_id = "invalid-uuid-token-0000"
+    invalid_resp = await tool.execute(
+        _build_inject_url(url, param, invalid_id, "GET"), context
+    )
+    invalid_status = invalid_resp.get("status_code", 0)
+    invalid_body_len = len(invalid_resp.get("body", "") or "")
+
     for test_id in ids[:6]:
         req = _build_inject_url(url, param, str(test_id), "GET")
         result = await tool.execute(req, context)
@@ -1185,17 +1229,25 @@ async def _execute_idor(params: dict, context: ExecutionContext, registry) -> Ob
     successful = [r for r in responses if r["status"] == 200 and r["body_len"] > 50]
     unique_bodies = len(set(r["body_preview"] for r in successful))
 
+    # 修复(2.10): 无效 id 基线判定 — 无效 id 也 200 且内容长度正常 → 公开资源
+    public_resource = invalid_status == 200 and invalid_body_len > 50
+
     obs = Observation(
         success=True,
-        tool_call={"tool": "http_request", "params": {"idor_test": True}, "result": {"responses": responses}},
+        tool_call={"tool": "http_request", "params": {"idor_test": True, "invalid_id_status": invalid_status},
+                   "result": {"responses": responses, "invalid_id_status": invalid_status}},
     )
 
-    if unique_bodies >= 2:
+    if unique_bodies >= 2 and not public_resource:
         obs.vuln_confirmed = True
         obs.severity = "high"
-        obs.finding = {"type": "idor", "evidence": f"{unique_bodies} 不同用户数据可访问", "param": param, "url": url}
+        obs.finding = {"type": "idor", "evidence": f"{unique_bodies} 不同用户数据可访问 (无效id状态={invalid_status})",
+                       "param": param, "url": url}
         obs.new_facts.append(f"IDOR 确认: 参数 {param} 可遍历不同用户数据")
         obs.summary = f"IDOR 确认: {unique_bodies} 个不同响应"
+    elif public_resource:
+        obs.summary = f"IDOR 未确认: 无效 id 也返回 {invalid_status}, 资源公开访问"
+        obs.new_facts.append("IDOR 排除: 资源无需授权即可访问(公开资源)")
     elif successful:
         obs.new_facts.append(f"端点接受 {param} 参数，返回数据")
         obs.summary = f"端点有效但响应相同 (可能非 IDOR)"

@@ -149,10 +149,12 @@ RCE_PAYLOADS: dict[str, list[dict]] = {
 
 SSTI_PAYLOADS: dict[str, list[dict]] = {
     "quick_scan": [
-        {"payload": "{{7*7}}", "desc": "Jinja2/Twig"},
-        {"payload": "${7*7}", "desc": "Freemarker"},
-        {"payload": "#{7*7}", "desc": "Ruby ERB"},
-        {"payload": "<%= 7*7 %>", "desc": "EJS"},
+        # 修复(2.4): 大数乘法(31337*31337=982009369, 9位结果)替代 {{7*7}},
+        # 配合精确回显判定避免"页面含 49 即误报"
+        {"payload": "{{31337*31337}}", "desc": "Jinja2/Twig"},
+        {"payload": "${31337*31337}", "desc": "Freemarker"},
+        {"payload": "#{31337*31337}", "desc": "Ruby ERB"},
+        {"payload": "<%= 31337*31337 %>", "desc": "EJS"},
         {"payload": "{{config}}", "desc": "Flask config"},
     ],
 }

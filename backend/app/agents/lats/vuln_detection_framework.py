@@ -190,7 +190,10 @@ VULN_DETECTION: dict[str, dict] = {
         "param_hints": ["template", "name", "message", "content", "text"],
         "endpoint_hints": ["template", "ssti", "render", "view"],
         "payloads": {
-            "phase1_expression":  ["{{7*7}}", "${7*7}", "<%= 7*7 %>", "#{7*7}"],
+            # 修复(2.4): 探测表达式从 {{7*7}} 升级为大数乘法(31337*31337=982009369,
+            # 9位结果几乎不可能自然出现在页面), 与精确回显判定(len>=6)配套,
+            # 根治"页面含 49 即误报"问题。
+            "phase1_expression":  ["{{31337*31337}}", "${31337*31337}", "<%= 31337*31337 %>", "#{31337*31337}"],
             "phase2_config":     ["{{config}}", "${settings}", "<%= process.env %>"],
             "phase3_rce":        ["{{''.__class__.__mro__[2].__subclasses__()}}"],
         },
@@ -333,12 +336,14 @@ def detect_signal(
             return {"level": "confirmed", "method": "content", "evidence": f"content: {kw}"}
 
     # 4. 时间盲注 (SQLi/RCE)
+    # 修复(2.3): 使用相对基线的延迟判定, 而非绝对耗时;
+    # 基线未测量(baseline_time_ms<=0)时不判定, 避免慢服务器/网络波动误报。
     threshold = detectors.get("time_threshold", 0)
-    if threshold > 0 and time_ms > threshold:
+    if threshold > 0 and baseline_time_ms > 0 and (time_ms - baseline_time_ms) > threshold:
         for sp in detectors.get("sleep_patterns", []):
             if sp in payload.lower():
                 return {"level": "confirmed", "method": "time_blind",
-                        "evidence": f"延迟 {time_ms}ms"}
+                        "evidence": f"延迟 {time_ms - baseline_time_ms}ms"}
 
     # 5. 响应长度变化
     len_threshold = detectors.get("response_len_change", 20)

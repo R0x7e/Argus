@@ -174,8 +174,27 @@ async def _verify_with_tools(hyp, context: ExecutionContext, state: VulnHuntStat
     vuln_type = hyp.type.lower()
     tool_configs = VERIFICATION_TOOLS.get(vuln_type, [])
 
-    # 获取目标 base URL（含端口）
+    # 修复(2.6): 认证类假设凭据门禁 — auth_test 依赖真实用户凭据做
+    # "未授权 vs 授权"对比。任务未配置凭据时, 硬塞 dummy token 会把
+    # 任何公开页面误判为未授权访问(auth_bypass) / IDOR。
+    # 无凭据 → 不做工具确认, 交由 LLM/人工复核。
+    task_config = state.get("task_config") or {}
     bb = state["blackboard"]
+    if bb and getattr(bb, "task_config", None):
+        task_config = task_config or bb.task_config
+    real_token = (task_config.get("user_a_token")
+                  or task_config.get("auth_token")
+                  or task_config.get("token", ""))
+    if vuln_type in ("auth_bypass", "idor") and not real_token:
+        logger.info("认证类假设 %s 无真实凭据, 跳过工具确认", vuln_type)
+        return {
+            "tool_used": "none",
+            "tool_result": {},
+            "tool_verified": False,
+            "note": "缺少真实用户凭据, 认证类假设未做工具确认, 需人工验证",
+        }
+
+    # 获取目标 base URL（含端口）
     target_profile = bb.target_profile or {}
     base_url = target_profile.get("base_url", f"http://{context.target_host}")
 
@@ -230,9 +249,19 @@ async def _verify_with_tools(hyp, context: ExecutionContext, state: VulnHuntStat
                         # No param to test — skip this tool
                         continue
 
+            elif tool_name == "ssrf_detect":
+                # 修复(2.7): ssrf_detect 强制要求 param 参数(此前配置缺失导致
+                # 专用工具必然失败, SSRF 验证永远走无效降级路径)。
+                # 从假设的 trigger_path 提取注入参数名, 缺省用 "url"。
+                if hyp.trigger_path and len(hyp.trigger_path) > 1:
+                    params["param"] = hyp.trigger_path[1]
+                else:
+                    params["param"] = "url"
+
             elif tool_name == "auth_test":
-                # auth_test requires user_a_token; use a dummy token for unauthenticated comparison
-                params["user_a_token"] = "dummy_test_token_12345"
+                # 修复(2.6): 使用任务配置的真实凭据(此前硬塞 dummy token 导致
+                # 公开端点系统性误报未授权访问)。凭据缺失已在函数开头拦截。
+                params["user_a_token"] = real_token
                 params["no_auth"] = True
 
             result = await _run_tool(tool_name, params, context)
@@ -455,12 +484,17 @@ def _evaluate_tool_result(vuln_type: str, tool_name: str, result: dict) -> bool:
         return any(ind in body for ind in xss_indicators)
 
     elif vuln_type == "ssti":
-        ssti_confirmed = [
-            ("49" in body and "{{7*7}}" not in body and "${7*7}" not in body),
-            ("7777777" in body),
-            ("SECRET_KEY" in body or "DEBUG" in body),
-        ]
-        return any(ssti_confirmed)
+        # 修复(2.4): 原判据"body 含 49"导致任何含数字 49 的页面误报。
+        # 改为精确计算值回显判定 — 与 actions.py 的 SSTI 检测逻辑保持一致。
+        # 特异性门槛: 计算结果须 ≥6 位(如 31337*31337=982009369)。
+        import re as _re_ssti
+        ssti_m = _re_ssti.search(r"(\d+)\s*\*\s*(\d+)", payload) if payload else None
+        if ssti_m:
+            ssti_expected = str(int(ssti_m.group(1)) * int(ssti_m.group(2)))
+            if len(ssti_expected) >= 6 and ssti_expected in body and payload.strip() not in body:
+                return True
+        # 配置信息泄露仍保留关键词判定 ({{config}} 类探测无乘法表达式)
+        return ("SECRET_KEY" in body or "DEBUG" in body)
 
     elif vuln_type == "open_redirect":
         location = headers.get("location", "") or headers.get("Location", "")

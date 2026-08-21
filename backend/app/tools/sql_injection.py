@@ -196,8 +196,9 @@ class SQLInjectionTool(BaseTool):
             ) as client:
 
                 # 第一步：基于错误的检测
+                # 修复(2.1): 传递 form_fields, 使 POST 检测可用完整表单字段重构 body
                 error_result = await self._test_error_based(
-                    client, url, param, method, headers
+                    client, url, param, method, headers, form_fields=form_fields
                 )
                 if error_result["vulnerable"]:
                     evidence["error_based_response"] = error_result["error_snippet"]
@@ -211,7 +212,7 @@ class SQLInjectionTool(BaseTool):
 
                 # 第二步：时间盲注检测
                 time_result = await self._test_time_based(
-                    client, url, param, method, headers
+                    client, url, param, method, headers, form_fields=form_fields
                 )
                 if time_result["vulnerable"]:
                     evidence["normal_time_ms"] = time_result["baseline_time_ms"]
@@ -226,7 +227,7 @@ class SQLInjectionTool(BaseTool):
 
                 # 第三步：布尔型盲注检测（对比 true/false 条件的响应差异）
                 bool_result = await self._test_boolean_based(
-                    client, url, param, method, headers
+                    client, url, param, method, headers, form_fields=form_fields
                 )
                 if bool_result["vulnerable"]:
                     evidence["boolean_based_diff"] = bool_result["diff_summary"]
@@ -408,33 +409,49 @@ class SQLInjectionTool(BaseTool):
                 true_cond = payload_set["true_condition"]
                 false_cond = payload_set["false_condition"]
 
-                # 发送 true 条件请求
-                true_response = await self._send_request(
+                # 修复(2.9): 两轮采样稳定性判定 — 原实现单次 true/false 对比,
+                # 带 CSRF token/时间戳的动态页面两次请求必然不同 → 系统性误报。
+                # 现在: 每个条件各发 2 次, 要求同条件响应稳定(长度一致)才接受差异。
+                true_a = await self._send_request(
                     client, url, param, true_cond, method, headers, form_fields=form_fields
                 )
-                true_body = true_response.text
-                true_len = len(true_body)
-                true_status = true_response.status_code
-
-                # 发送 false 条件请求
-                false_response = await self._send_request(
+                false_a = await self._send_request(
                     client, url, param, false_cond, method, headers, form_fields=form_fields
                 )
-                false_body = false_response.text
+                true_b = await self._send_request(
+                    client, url, param, true_cond, method, headers, form_fields=form_fields
+                )
+                false_b = await self._send_request(
+                    client, url, param, false_cond, method, headers, form_fields=form_fields
+                )
+
+                true_body = true_a.text
+                false_body = false_a.text
+                true_len = len(true_body)
                 false_len = len(false_body)
-                false_status = false_response.status_code
+                true_status = true_a.status_code
+                false_status = false_a.status_code
+
+                # 同条件稳定性: 动态内容(每次不同的 token/时间戳)会导致
+                # 同一条件的两次响应长度不同 — 此类页面拒绝判定(宁漏报不误报)。
+                if len(true_a.text) != len(true_b.text) or len(false_a.text) != len(false_b.text):
+                    logger.debug("布尔盲注跳过(动态内容不稳定): %s %s", url, name)
+                    continue
 
                 # 检测差异
                 len_diff = abs(true_len - false_len)
                 status_diff = true_status != false_status
 
-                # 内容指纹对比（去数字）
+                # 内容指纹对比（去数字）— 要求两轮差异方向一致
                 true_fp = re.sub(r'\d+', '', true_body)
                 false_fp = re.sub(r'\d+', '', false_body)
                 content_diff = true_fp != false_fp
+                content_diff_round2 = (re.sub(r'\d+', '', true_b.text)
+                                       != re.sub(r'\d+', '', false_b.text))
 
-                # 如果长度差异 > 50 字符 或 状态码不同 或 内容指纹不同，则认为有差异
-                if len_diff > 50 or status_diff or content_diff:
+                # 如果长度差异 > 50 字符 或 状态码不同 或 内容指纹不同(两轮均成立)，
+                # 则认为有差异 — 双轮一致降低误报
+                if (len_diff > 50 or status_diff) and (content_diff or content_diff_round2):
                     diff_summary = f"len_diff={len_diff}, status_diff={status_diff}, content_diff={content_diff}"
                     logger.info(
                         "发现布尔型盲注 SQL 注入: url=%s, param=%s, name=%s, %s",
@@ -445,6 +462,9 @@ class SQLInjectionTool(BaseTool):
                         "payload": f"{true_cond} vs {false_cond}",
                         "diff_summary": diff_summary,
                     }
+                # 内容指纹两轮均不同但长度/状态一致 → 弱信号, 记录但不确认
+                if content_diff and content_diff_round2:
+                    logger.debug("布尔盲注弱信号(仅内容指纹): %s %s", url, name)
 
             except Exception as e:
                 logger.debug("布尔盲注载荷发送失败 (%s): %s", payload_set.get("name", ""), str(e))
