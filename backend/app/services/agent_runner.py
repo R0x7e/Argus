@@ -171,17 +171,22 @@ class AgentRunner:
         # 为当前任务创建独立的 LLM 客户端实例，避免并发任务间状态污染
         from app.agents.llm import LLMClient
         from app.agents.token_budget import TokenBudget
-        from app.agents.lats.graph import register_task_llm_client, unregister_task_llm_client
         from app.config import get_settings
 
         # 将 str task_id 转换为 uuid.UUID，供 TaskService 数据库操作使用
         task_uuid = uuid_mod.UUID(task_id) if isinstance(task_id, str) else task_id
 
-        task_llm = LLMClient()
-        task_llm.token_budget = TokenBudget(task_id=task_id, total_budget=500_000)
-        register_task_llm_client(task_id, task_llm)
-
+        # 防御性修复: import 与初始化全部移入 try 块。
+        # 历史 bug: `from app.agents.lats.graph import ...` 原在 try 块之外,
+        # 一旦 import 链抛异常(如缺失模块), 异常逃逸所有 except 分支,
+        # asyncio 后台任务静默消亡, 任务状态永远停留在 running 且无任何事件。
         try:
+            from app.agents.lats.graph import register_task_llm_client, unregister_task_llm_client
+
+            task_llm = LLMClient()
+            task_llm.token_budget = TokenBudget(task_id=task_id, total_budget=500_000)
+            register_task_llm_client(task_id, task_llm)
+
             # 根据 mode 构建不同的图和初始状态
             if mode == "lats":
                 from app.agents.lats.graph import build_lats_graph, create_lats_initial_state
