@@ -13,7 +13,6 @@ v2 新增:
 
 import json
 import logging
-import re
 import uuid
 from datetime import datetime, timezone
 from typing import Annotated, Any, TypedDict
@@ -404,20 +403,7 @@ def _is_endpoint_injectable(path: str) -> bool:
 
 
 # ──── P6: 配置路径精确约束 ────
-# L1-fix: 旧表用 `in` 子串匹配, '.git/'(带斜杠) 漏判 'foo.php/.git'(无斜杠)
-# 导致 dir_scan 的 bogus 目录被 _infer_vuln_from_path 误判成 SQLi 端点。
-# 改为正则, 版本控制目录以 .git/.svn/.hg/.bzr 后接 / 或字符串尾或 . 即匹配。
-_CONFIG_PATH_PATTERNS_V2 = (
-    '.gitconfig', '.gitignore', '.env', 'dockerfile', 'docker-compose',
-    '.htaccess', '.htpasswd', 'robots.txt', 'sitemap', 'composer.lock',
-    'package-lock', 'yarn.lock', 'Gemfile.lock', 'Pipfile.lock',
-    '.DS_Store', 'web.config', 'web.xml', 'server.xml', 'thumbs.db',
-    '.project', '.classpath', '.settings/', 'backup/', 'dump/',
-    'phpinfo', 'info.php', 'test.php', 'readme', 'changelog',
-    'license', 'copying',
-)
-# 版本控制目录正则 — 匹配 .git/.svn/.hg/.bzr (后跟 / 或 . 或字符串尾)
-_VERSION_CONTROL_RE = re.compile(r'\.(git|svn|hg|bzr)(?:[/.]|$)')
+# 常量与正则已迁移至 path_semantics.py（单一真相源），此处仅保留委托入口。
 
 
 def _is_config_path(path: str) -> bool:
