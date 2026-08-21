@@ -90,6 +90,14 @@ class AgentRunner:
         pause_event = asyncio.Event()
         pause_event.set()
         self._pause_events[task_id] = pause_event
+        # 修复(4.1): 注册到 emit 模块的暂停协调注册表, 图节点边界据此挂起
+        from app.agents.emit import register_pause_event
+        register_pause_event(task_id, pause_event)
+
+        # 修复(4.2): 注册 finding 即时落库 sink — 图内确认漏洞立即持久化,
+        # 中途失败/超时/终止不再丢失已确认漏洞
+        from app.agents.lats.graph import register_finding_sink
+        register_finding_sink(task_id, self._make_finding_sink(task_id))
 
         # 创建后台任务
         task = asyncio.create_task(
@@ -125,12 +133,13 @@ class AgentRunner:
         终止任务
 
         通过取消 asyncio.Task 强制中断图执行。
-        取消后的清理逻辑在 _run_graph 的 CancelledError 处理中完成。
+        修复(4.3): 不再立即 _cleanup — 清理统一由 _run_graph 的 finally
+        完成(cancel 处理 + unregister), 避免快速重启任务时旧任务注销
+        新任务的专属 LLM 客户端/暂停事件。
         """
         if task_id in self._tasks:
             self._tasks[task_id].cancel()
             logger.info("agent_task_terminated", task_id=task_id)
-            self._cleanup(task_id)
 
     def is_running(self, task_id: str) -> bool:
         """
@@ -222,9 +231,13 @@ class AgentRunner:
             )
 
             # 处理执行结果：持久化漏洞发现和报告
+            # 修复(4.1): 事务分离 — 事务1: findings/reports 落库;
+            # 事务2: 状态转换+完成事件。状态转换异常(如非法迁移)不再
+            # 连带回滚已确认的漏洞数据。
+            bb = result.get("blackboard")
+            findings_count = len(bb.findings) if bb else 0
             async with self._session_factory() as db:
                 # 保存漏洞发现到 findings 表
-                bb = result.get("blackboard")
                 if bb and bb.findings:
                     finding_svc = FindingService(db)
                     for f in bb.findings:
@@ -235,8 +248,21 @@ class AgentRunner:
                             safe_payload = _sanitize_for_db(str(getattr(f, "payload", "")))[:2000]
                             safe_steps = _sanitize_for_db(getattr(f, "reproduction_steps", []))
                             safe_evidence = _sanitize_for_db(getattr(f, "evidence", {}))
+                            # 修复(4.2): 图内 sink 已即时落库, 兜底按 hypothesis_id 幂等查重
+                            if h_id:
+                                from sqlalchemy import select
+                                from app.models.finding import Finding
+                                existed = await db.execute(
+                                    select(Finding.id).where(
+                                        Finding.task_id == task_uuid,
+                                        Finding.hypothesis_id == uuid_mod.UUID(h_id) if isinstance(h_id, str) else Finding.hypothesis_id == h_id,
+                                    )
+                                )
+                                if existed.scalar_one_or_none():
+                                    logger.info("finding_sink_already_persisted", task_id=task_id, hypothesis_id=h_id)
+                                    continue
                             await finding_svc.create_finding(
-                                task_id=uuid_mod.UUID(task_id) if isinstance(task_id, str) else task_id,
+                                task_id=task_uuid,
                                 hypothesis_id=uuid_mod.UUID(h_id) if h_id else None,
                                 type=getattr(f, "type", "unknown"),
                                 severity=getattr(f, "severity", "info"),
@@ -263,9 +289,13 @@ class AgentRunner:
                             severity_distribution=_sanitize_for_db(report.get("severity_distribution", {})),
                         )
 
-                # 更新任务状态为完成，并记录发现数量
+                await db.commit()
+                # 事务1 提交: findings/reports 已落库(独立于状态转换)
+
+            # 修复(4.1): 事务2 — 状态转换 + 完成事件, 独立会话提交。
+            # 状态转换失败(异常)不影响已落库的漏洞数据。
+            async with self._session_factory() as db:
                 task_svc = TaskService(db)
-                findings_count = len(bb.findings) if bb else 0
                 await task_svc.transition_status(task_uuid, "done")
                 task_obj = await task_svc.get_task(task_uuid)
                 iterations = result.get("iteration_count", 0) or result.get("current_cycle", 0)
@@ -277,7 +307,6 @@ class AgentRunner:
                 }
 
                 # 发射任务完成事件
-                findings_count = len(bb.findings) if bb else 0
                 await event_bus.publish(
                     db=db,
                     task_id=task_id,
@@ -388,6 +417,50 @@ class AgentRunner:
         self._tasks.pop(task_id, None)
         self._pause_events.pop(task_id, None)
         self._active_states.pop(task_id, None)  # v2
+        # 修复(4.1/4.2): 注销暂停事件注册与 finding sink
+        try:
+            from app.agents.emit import unregister_pause_event
+            unregister_pause_event(task_id)
+            from app.agents.lats.graph import unregister_finding_sink
+            unregister_finding_sink(task_id)
+        except Exception:
+            pass
+
+    def _make_finding_sink(self, task_id: str):
+        """修复(4.2): 构造 finding 即时落库 sink(闭包绑定 task_id)。
+
+        图内确认漏洞时由 graph 模块回调, 使用独立 DB session 立即持久化,
+        不等待整图结束 — 中途失败/超时/终止时已确认漏洞不丢失。
+        """
+        task_uuid = uuid_mod.UUID(task_id) if isinstance(task_id, str) else task_id
+
+        async def _sink(finding) -> None:
+            try:
+                async with self._session_factory() as db:
+                    finding_svc = FindingService(db)
+                    safe_description = _sanitize_for_db(str(getattr(finding, "description", "")))[:5000]
+                    safe_payload = _sanitize_for_db(str(getattr(finding, "payload", "")))[:2000]
+                    safe_steps = _sanitize_for_db(getattr(finding, "reproduction_steps", []))
+                    safe_evidence = _sanitize_for_db(getattr(finding, "evidence", {}))
+                    await finding_svc.create_finding(
+                        task_id=task_uuid,
+                        hypothesis_id=uuid_mod.UUID(getattr(finding, "hypothesis_id", None)) if getattr(finding, "hypothesis_id", None) else None,
+                        type=getattr(finding, "type", "unknown"),
+                        severity=getattr(finding, "severity", "info"),
+                        title=_sanitize_for_db(str(getattr(finding, "title", "未命名发现")))[:500],
+                        description=safe_description,
+                        trigger_path=_sanitize_for_db(getattr(finding, "trigger_path", [])),
+                        payload=safe_payload,
+                        reproduction_steps=safe_steps,
+                        evidence=safe_evidence,
+                    )
+                    await db.commit()
+                    logger.info("finding_sink_persisted", task_id=task_id,
+                                type=getattr(finding, "type", "unknown"))
+            except Exception as e:
+                logger.error("finding_sink_failed", task_id=task_id, error=str(e))
+
+        return _sink
 
     async def _sync_agent_executions_on_failure(
         self, task_id: str, failure_reason: str

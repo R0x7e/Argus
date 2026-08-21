@@ -253,14 +253,16 @@ async def terminate_task(
     """终止任务并停止后台 Agent 执行"""
     try:
         await verify_task_ownership(str(task_id), user, db)
-        service = TaskService(db)
-        task = await service.transition_status(task_id, "terminated")
 
-        # 终止后台 Agent 执行
+        # 修复(4.3): 不再先行转换状态 — 状态由 agent_runner 的
+        # CancelledError 处理器统一转换(避免二次 terminated 转换抛 TaskStateError,
+        # 导致 AgentExecution 同步被跳过)。
         runner = _get_agent_runner(request)
         await runner.terminate_task(str(task_id))
 
-        return ApiResponse(message="任务已终止", data=TaskResponse.model_validate(task))
+        # 返回当前任务状态(取消为异步, 状态稍后更新为 terminated)
+        task = await service.get_task(task_id)
+        return ApiResponse(message="任务终止中", data=TaskResponse.model_validate(task))
     except ArgusBaseError:
         raise
     except HTTPException:

@@ -46,6 +46,32 @@ _expansion_engine: ExpansionEngine | None = None
 # 每任务独立的 LLM 客户端实例，避免并发任务间状态污染
 _task_llm_clients: dict[str, LLMClient] = {}
 
+# 修复(4.2): finding 即时落库 sink 注册表。
+# agent_runner 启动任务时注册, 图内确认漏洞时立即持久化,
+# 中途失败/超时/终止不再丢失已确认漏洞。
+_FINDING_SINKS: dict[str, Any] = {}
+
+
+def register_finding_sink(task_id: str, sink) -> None:
+    """注册任务 finding 落库 sink(由 agent_runner 调用)"""
+    _FINDING_SINKS[task_id] = sink
+
+
+def unregister_finding_sink(task_id: str) -> None:
+    """注销任务 finding 落库 sink(由 agent_runner 清理时调用)"""
+    _FINDING_SINKS.pop(task_id, None)
+
+
+async def _persist_finding_sink(task_id: str, finding: VulnFinding) -> None:
+    """调用任务注册的 sink 将 finding 立即落库(sink 异常不影响主流程)"""
+    sink = _FINDING_SINKS.get(task_id)
+    if sink is None:
+        return
+    try:
+        await sink(finding)
+    except Exception as e:
+        logger.error("finding_sink_error", task_id=task_id, error=str(e))
+
 
 def register_task_llm_client(task_id: str, client: LLMClient) -> None:
     """注册任务专属的 LLM 客户端实例"""
@@ -117,6 +143,9 @@ async def lats_recon_node(state: dict) -> dict:
     from app.agents.prompts.orchestrator import ORCHESTRATOR_SYSTEM_PROMPT
 
     task_id = state["task_id"]
+    # 修复(4.1): 节点边界暂停检查 — 暂停期间在此挂起(emit 模块注册表), 恢复后继续
+    from app.agents.emit import ensure_not_paused
+    await ensure_not_paused(task_id)
     task_config = state.get("task_config", {}) or {}
     target_url = task_config.get("target_url", "")
     bb = state["blackboard"]
@@ -665,6 +694,9 @@ async def lats_init_tree_node(state: dict) -> dict:
     """初始化搜索树 — 将攻击面转换为初始分支 (v2: 标记为 SEED)"""
     bb = state["blackboard"]
     task_id = state["task_id"]
+    # 修复(4.1): 节点边界暂停检查 — 暂停期间在此挂起(emit 模块注册表), 恢复后继续
+    from app.agents.emit import ensure_not_paused
+    await ensure_not_paused(task_id)
     task_config = state.get("task_config", {}) or {}  # v18-fix
     attack_surface = bb.attack_surface or {}
     target_url = bb.target_profile.get("base_url", "")
@@ -1162,6 +1194,9 @@ async def lats_mcts_select_node(state: dict) -> dict:
     """MCTS 选择 (v2: 自适应多因素选择 + cold start)"""
     tree: SearchTree = state["search_tree"]
     task_id = state["task_id"]
+    # 修复(4.1): 节点边界暂停检查 — 暂停期间在此挂起(emit 模块注册表), 恢复后继续
+    from app.agents.emit import ensure_not_paused
+    await ensure_not_paused(task_id)
     bb = state.get("blackboard", None)  # P1-1: 获取 blackboard 以访问 shared_knowledge
     pool = _get_executor_pool()
     cycle = state.get("current_cycle", 0)
@@ -1265,6 +1300,9 @@ async def lats_react_execute_node(state: dict) -> dict:
     """ReAct 执行 — 并发运行 ReAct Agents 在选中的节点上"""
     tree: SearchTree = state["search_tree"]
     task_id = state["task_id"]
+    # 修复(4.1): 节点边界暂停检查 — 暂停期间在此挂起(emit 模块注册表), 恢复后继续
+    from app.agents.emit import ensure_not_paused
+    await ensure_not_paused(task_id)
     bb = state["blackboard"]
     task_config = state.get("task_config", {}) or {}
     selected_ids = state.get("selected_nodes", [])
@@ -1427,6 +1465,9 @@ async def lats_react_execute_node(state: dict) -> dict:
             bb.findings.append(finding)
             findings_this_round.append(finding)
 
+            # 修复(4.2): 确认即落库 — 不等待整图结束(中途失败/超时/终止不丢失)
+            await _persist_finding_sink(task_id, finding)
+
             await emit(task_id, "lats_react", "finding_confirmed", {
                 "type": finding.type, "severity": finding.severity,
                 "endpoint": node.state.current_endpoint,
@@ -1490,6 +1531,9 @@ async def lats_expand_node(state: dict) -> dict:
     tree: SearchTree = state["search_tree"]
     bb = state["blackboard"]
     task_id = state["task_id"]
+    # 修复(4.1): 节点边界暂停检查 — 暂停期间在此挂起(emit 模块注册表), 恢复后继续
+    from app.agents.emit import ensure_not_paused
+    await ensure_not_paused(task_id)
     cycle = state.get("current_cycle", 0)
     react_results = state.get("react_results", [])
     target_url = bb.target_profile.get("base_url", "") if bb.target_profile else ""
@@ -1694,6 +1738,9 @@ async def lats_evaluate_node(state: dict) -> dict:
     tree: SearchTree = state["search_tree"]
     bb = state["blackboard"]
     task_id = state["task_id"]
+    # 修复(4.1): 节点边界暂停检查 — 暂停期间在此挂起(emit 模块注册表), 恢复后继续
+    from app.agents.emit import ensure_not_paused
+    await ensure_not_paused(task_id)
     cycle = state.get("current_cycle", 0)
     max_cycles = state.get("max_cycles", 15)
     results = state.get("react_results", [])
@@ -1869,6 +1916,9 @@ async def lats_rescue_node(state: dict) -> dict:
     tree: SearchTree = state["search_tree"]
     bb = state["blackboard"]
     task_id = state["task_id"]
+    # 修复(4.1): 节点边界暂停检查 — 暂停期间在此挂起(emit 模块注册表), 恢复后继续
+    from app.agents.emit import ensure_not_paused
+    await ensure_not_paused(task_id)
     task_config = state.get("task_config", {}) or {}
     target_url = bb.target_profile.get("base_url", "") if bb.target_profile else ""
     focus_vuln_types = bb.focus_vuln_types or task_config.get("focus_vuln_types", [])

@@ -17,12 +17,15 @@ from app.schemas.task import TaskCreate, TaskListFilter, TaskUpdate
 
 
 # 合法的状态转换映射表
+# 修复(4.1): paused 增加 failed(暂停中任务崩溃可转失败, 避免永久卡死);
+# transition_status 幂等化(见下), 允许 terminated 重复转换(terminate 竞态)。
 VALID_TRANSITIONS: dict[str, set[str]] = {
     "created": {"running"},
     "running": {"paused", "done", "failed", "partial_done", "terminated"},
-    "paused": {"running", "terminated"},
+    "paused": {"running", "terminated", "failed"},
     "failed": {"running", "terminated"},
     "partial_done": {"running", "terminated"},
+    "terminated": set(),
 }
 
 # 终态集合（进入终态时需要设置 completed_at）
@@ -161,6 +164,12 @@ class TaskService:
         """
         task = await self.get_task(task_id)
         current_status = task.status
+
+        # 修复(4.1): 幂等化 — 目标状态 == 当前状态时直接返回。
+        # 解决 terminate 竞态(API 先行转换 + CancelledError 处理器二次转换
+        # 导致的 TaskStateError), 及暂停后任务完成路径的重复转换。
+        if new_status == current_status:
+            return task
 
         # 校验状态转换合法性
         allowed = VALID_TRANSITIONS.get(current_status, set())

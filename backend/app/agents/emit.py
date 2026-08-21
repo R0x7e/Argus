@@ -7,6 +7,7 @@
 其他类型的事件发布失败不会中断扫描流程。
 """
 
+import asyncio
 import logging
 
 logger = logging.getLogger(__name__)
@@ -17,6 +18,33 @@ _CRITICAL_EVENT_TYPES = frozenset({
     "task_completed",
     "task_failed",
 })
+
+# ──── 暂停协调注册表 (修复 4.1) ────
+# 历史 bug: agent_runner 创建的 pause_event 从未被图消费, 暂停按钮是空操作;
+# 且暂停后任务正常完成时 paused→done 非法转换导致单事务回滚、findings 全丢。
+# 现在: agent_runner 将暂停事件注册到此处, 各图节点在入口处
+# await ensure_not_paused(task_id) 在节点边界挂起, 恢复后继续执行。
+_PAUSE_EVENTS: dict[str, asyncio.Event] = {}
+
+
+def register_pause_event(task_id: str, event: asyncio.Event) -> None:
+    """注册任务的暂停控制事件(由 agent_runner 在启动任务时调用)"""
+    _PAUSE_EVENTS[task_id] = event
+
+
+def unregister_pause_event(task_id: str) -> None:
+    """注销任务的暂停控制事件(由 agent_runner 在任务清理时调用)"""
+    _PAUSE_EVENTS.pop(task_id, None)
+
+
+async def ensure_not_paused(task_id: str) -> None:
+    """在节点边界检查暂停状态 — 已暂停则挂起直到恢复。
+
+    在图节点入口调用。暂停期间不消耗 LLM/工具预算, 恢复后继续执行。
+    """
+    ev = _PAUSE_EVENTS.get(task_id)
+    if ev is not None and not ev.is_set():
+        await ev.wait()
 
 
 async def emit(
