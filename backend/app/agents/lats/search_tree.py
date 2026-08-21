@@ -107,6 +107,8 @@ class SearchNode:
     #    "content_type": str, "has_forms": bool}
     # v2: 估值衰减因子 (每次 backprop 乘以 0.85, <0.1 时标记 exhausted)
     value_decay_factor: float = 1.0
+    # 修复(B4): 最近 backtrack 周期 — 冷却期内不重新选中(避免空转)
+    last_backtrack_cycle: int = 0
     @property
     def average_reward(self) -> float:
         if self.visit_count == 0:
@@ -132,10 +134,14 @@ class SearchTree:
         self.nodes: dict[str, SearchNode] = {}
         self.root_id: str | None = None
         self.global_step: int = 0
+        self.current_cycle: int = 0          # 修复(B2): 当前周期(供 recency 评分)
         self.findings: list[dict] = []
         self.recent_selections: list[str] = []
         self.graveyard: dict[str, SearchNode] = {}
         self.total_expected_steps: int = 200
+        # 修复(B7): 跨周期分支去重集合 — (vuln_type, endpoint, param) 三元组,
+        # 生命周期与树一致(任务维度), 供扩展引擎 dedupe 使用
+        self.seen_branches: set[tuple[str, str, str]] = set()
 
     def set_root(self, node: SearchNode) -> None:
         self.root_id = node.id
@@ -219,7 +225,10 @@ class SearchTree:
         return 1.0 - sum(similarities) / len(similarities)
 
     def _recency_score(self, node: SearchNode) -> float:
-        age = max(1, node.created_at_cycle)
+        # 修复(B2): 近因分方向修正 — 原实现 age=created_at_cycle 使老节点
+        # 得分最高(exp(0)=1.0), 名为"近因"实为"资历", 新扩展分支被系统性压后。
+        # 现在: age = 当前周期 - 创建周期, 越新得分越高(与新分支优先探索一致)。
+        age = max(0, self.current_cycle - node.created_at_cycle)
         return math.exp(-age / 3.0)
 
     def _knowledge_score(self, node: SearchNode, knowledge: Any) -> float:
@@ -301,11 +310,17 @@ class SearchTree:
             # v5: 根节点不应被选中执行
             if node.id == self.root_id:
                 continue
+            # 修复(B4): backtrack 冷却 — 最近 2 个周期内 backtrack 过的节点
+            # 不重新选中(原实现高价值节点反复重跑完整 ReAct 空转至 visit 上限)
+            if node.last_backtrack_cycle and node.last_backtrack_cycle >= self.current_cycle - 2:
+                continue
             if node.status in (NodeStatus.SEED, NodeStatus.PROMOTED, NodeStatus.HIGH_SIGNAL, NodeStatus.UNEXPLORED, NodeStatus.NEEDS_EXPANSION, NodeStatus.LOW_SIGNAL):
                 candidates.append(node)
         return candidates
 
     def select_batch(self, batch_size: int = 4, exploration_weight: float = 1.414, current_cycle: int = 0, cold_start_until_cycle: int = 1, knowledge: Any = None) -> list[SearchNode]:
+        # 修复(B2): 记录当前周期供 _recency_score 使用(所有评分路径统一)
+        self.current_cycle = current_cycle
         candidates = self._collect_candidates()
         if not candidates:
             return []
@@ -389,20 +404,26 @@ class SearchTree:
     def backpropagate(self, node_id: str, reward: float) -> None:
         self.global_step += 1
         current = self.nodes.get(node_id)
-        decay = 1.0
         while current:
             current.visit_count += 1
-            current.total_reward += reward * decay
+            # 修复(B8): total_reward 累加真实奖励(原实现按祖先层级 ×0.85^level 折扣,
+            # 使 average_reward 非真实均值, Wilson 置信区间系统性偏深节点)。
+            # 折扣语义已由 value_decay_factor 单独管理(B1)。
+            current.total_reward += reward
             current.last_visit_step = self.global_step
             if current.visit_count > 0:
                 current.empirical_value = current.total_reward / current.visit_count
-            # v2: 每次访问衰减 value_estimate, 低于阈值标记 exhausted
-            current.value_decay_factor *= 0.85
+            # 修复(B1): value_decay 仅无正收益时衰减 — 原实现无条件 ×0.85,
+            # 约 15 次访问即把高价值节点标记 EXHAUSTED(0.85^15≈0.087<0.1),
+            # 无视真实正信号。有正收益时缓慢恢复。
+            if current.total_reward <= 0:
+                current.value_decay_factor *= 0.85
+            else:
+                current.value_decay_factor = min(1.0, current.value_decay_factor * 1.1)
             if current.value_decay_factor < 0.1 and current.status not in (
                 NodeStatus.CONFIRMED_VULN, NodeStatus.EXHAUSTED, NodeStatus.PRUNED, NodeStatus.KILLED,
             ):
                 current.status = NodeStatus.EXHAUSTED
-            decay *= 0.85
             current = self.nodes.get(current.parent_id) if current.parent_id else None
 
     # ──── Pruning + Graveyard ────
@@ -588,7 +609,18 @@ class SearchTree:
             "exploration_weight": round(self._exploration_weight(self.global_step), 4),
         }
 
-    def create_child_node(self, parent: SearchNode, action: str, action_params: dict, vuln_type: str | None = None, endpoint: str | None = None, param: str | None = None, value_estimate: float = 0.5, created_at_cycle: int = 0) -> SearchNode:
+    def create_child_node(self, parent: SearchNode, action: str, action_params: dict, vuln_type: str | None = None, endpoint: str | None = None, param: str | None = None, value_estimate: float = 0.5, created_at_cycle: int = 0, dedupe: bool = False) -> SearchNode | None:
+        """创建子节点。
+
+        修复(B7): dedupe=True 时按 (vuln_type, endpoint, param) 跨周期去重 —
+        同一组合已存在则返回 None(调用方跳过), 防止扩展引擎重复建分支浪费预算。
+        去重集合挂树实例(生命周期=任务), 实现跨周期去重。
+        """
+        if dedupe:
+            _key = (vuln_type or "", endpoint or "", param or "")
+            if _key in self.seen_branches:
+                return None
+            self.seen_branches.add(_key)
         child_state = parent.state.copy()
         if vuln_type:
             child_state.vuln_type = vuln_type

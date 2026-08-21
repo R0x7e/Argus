@@ -1970,9 +1970,13 @@ def route_from_evaluate(state: dict) -> str:
         tree_stats_now = tree.stats() if tree else {}
         explored_now = tree_stats_now.get("explored", 0)
         last_explored = state.get("_last_explored", 0)
-        if dry_cycles >= 5 and explored_now == last_explored and new_branches == 0:
-            logger.info("连续 %d 轮无新探索(explored=%d, new_branches=%d)，进入报告",
-                         dry_cycles, explored_now, new_branches)
+        # 修复(B9): anti-spin 用"实质发现数(discoveries)"而非 new_branches —
+        # step_limit 路径每周期机械产出 6 个 explore_depth 分支(无需任何发现),
+        # 使 new_branches==0 永不满足, 零发现任务空转到硬上限。
+        new_discoveries = expansion_stats.get("discoveries", 0)
+        if dry_cycles >= 5 and explored_now == last_explored and new_discoveries == 0:
+            logger.info("连续 %d 轮无实质发现(explored=%d, discoveries=%d)，进入报告",
+                         dry_cycles, explored_now, new_discoveries)
             return "reporter"
 
     if bb:

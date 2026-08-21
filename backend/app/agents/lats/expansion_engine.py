@@ -702,6 +702,13 @@ class ExpansionEngine:
                 param = params.get("param", node.state.current_param)
                 vt = params.get("vuln_type", node.state.vuln_type)
 
+                # 修复(B7): LLM 建议端点合法性校验 — 幻觉端点直接丢弃,
+                # 不进入搜索树挤占节点上限。
+                from .endpoint_normalizer import normalize_endpoint_path as _norm_ep
+                if ep and not _norm_ep(str(ep)):
+                    logger.info("LLM 扩展丢弃非法端点建议: %s", str(ep)[:60])
+                    continue
+
                 child = tree.create_child_node(
                     parent=node,
                     action=action,
@@ -711,7 +718,10 @@ class ExpansionEngine:
                     param=param,
                     value_estimate=value,
                     created_at_cycle=current_cycle,
+                    dedupe=True,  # 修复(B7): 跨周期组合去重
                 )
+                if child is None:  # 组合已存在 → 跳过
+                    continue
                 child.status = NodeStatus.SEED
                 created_count += 1
                 self.quotas.record_creation(DiscoveryType.LLM_SUGGESTION)
@@ -1067,7 +1077,10 @@ class ExpansionEngine:
                 action_params={"endpoint": ep, "param": param, "vuln_type": vuln, "payload": alt, "depth_strategy": f"alt_payload_{i}"},
                 vuln_type=vuln, endpoint=ep, param=param,
                 value_estimate=max(0.4, node.value_estimate * 0.85), created_at_cycle=current_cycle,
+                dedupe=True,  # 修复(B7): 跨周期组合去重
             )
+            if child is None:
+                continue
             child.status = NodeStatus.SEED
             created.append(child)
 
@@ -1089,7 +1102,10 @@ class ExpansionEngine:
                 action_params={"endpoint": ep, "param": alt_p, "vuln_type": vuln, "depth_strategy": "alt_param"},
                 vuln_type=vuln, endpoint=ep, param=alt_p,
                 value_estimate=max(0.35, node.value_estimate * 0.7), created_at_cycle=current_cycle,
+                dedupe=True,  # 修复(B7): 跨周期组合去重
             )
+            if child is None:
+                continue
             child.status = NodeStatus.LOW_SIGNAL
             created.append(child)
 
@@ -1100,12 +1116,23 @@ class ExpansionEngine:
                 action_params={"endpoint": ep, "param": param, "vuln_type": vuln, "method": method, "depth_strategy": f"http_{method}"},
                 vuln_type=vuln, endpoint=ep, param=param,
                 value_estimate=max(0.3, node.value_estimate * 0.6), created_at_cycle=current_cycle,
+                dedupe=True,  # 修复(B7): 跨周期组合去重
             )
+            if child is None:
+                continue
             child.status = NodeStatus.LOW_SIGNAL
             created.append(child)
 
         logger.info("expand_node_for_depth: %d children for %s @ %s (depth %d→%d)",
                     len(created), vuln, ep, node.depth, node.depth + 1)
+
+        # 修复(B6): 全部子节点继承父节点端点能力元数据(http_method/form_fields/
+        # reachable) — 原实现深度扩展节点不携带, POST-only 端点探测回退 GET 打不到。
+        if hasattr(node, "endpoint_metadata") and node.endpoint_metadata:
+            for _c in created:
+                if not getattr(_c, "endpoint_metadata", None):
+                    _c.endpoint_metadata = dict(node.endpoint_metadata or {})
+
         return created
 
     def get_expansion_stats(self) -> dict:

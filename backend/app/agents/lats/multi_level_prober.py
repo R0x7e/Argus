@@ -344,11 +344,20 @@ class QuickProber:
             return "needs_deeper_probe"
 
         # ── auth_bypass 特殊处理 ──
+        # 修复(B5): 原实现 200/401/403 一律 promote, 无注入证据 —
+        # auth_bypass 分支泛滥(admin/login 等路径大量生成), 每次都白烧 ReAct。
+        # 现在要求真实"未授权→可访问"转变或响应差异证据。
         if r.vuln_type == "auth_bypass":
-            if r.baseline_status in (401, 403):
+            # 基线需认证(401/403) → 探测后可访问(200/302): 真实绕过
+            if r.baseline_status in (401, 403) and r.inject_status in (200, 302):
                 return "promoted"
+            # 基线公开(200) → 需要响应差异证据才 promote, 否则降级 low_signal
             if r.baseline_status == 200:
-                return "promoted"
+                _inj_body = signals.get("inject_body", "") or ""
+                _diff = abs(len(_inj_body) - r.baseline_length)
+                if _diff > 100 or r.inject_status != r.baseline_status:
+                    return "promoted"
+                return "low_signal"
 
         # v2/L2-P2a: 多类型 SignalDetector — confirmed/strong 信号直接 promoted
         # (治 R6: 旧实现仅 SQLi error 才 promote, RCE uid= 反射被当 no_signal 杀掉)
