@@ -125,6 +125,9 @@ class PageExtractionStrategy(ABC):
             action = action_m.group(1) if action_m else ""
             method = method_m.group(1).upper() if method_m else "GET"
             params = input_pattern.findall(form_body)
+            # 修复(LA2 副作用): 三捕获组(引号/无引号)返回元组 → 扁平化取首个非空组
+            if params and isinstance(params[0], tuple):
+                params = [g[0] or g[1] or g[2] for g in params]
 
             # 检测表单类型
             has_password = "password" in form_body.lower()

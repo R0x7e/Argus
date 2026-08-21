@@ -258,6 +258,9 @@ def _extract_forms(html: str) -> list[dict]:
         method_m = method_pattern.search(form_tag)
         method = method_m.group(1).upper() if method_m else "GET"
         params = input_pattern.findall(form_body)
+        # 修复(LA2 副作用): 三捕获组(引号/无引号)返回元组 → 扁平化取首个非空组
+        if params and isinstance(params[0], tuple):
+            params = [g[0] or g[1] or g[2] for g in params]
         if action or params:
             forms.append({
                 "action": action,

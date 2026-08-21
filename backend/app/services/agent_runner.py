@@ -107,16 +107,17 @@ class AgentRunner:
         # 更新保持兼容。记录失败不阻塞任务启动。
         try:
             from app.models.agent_execution import AgentExecution
+            _exec_task_uuid = uuid_mod.UUID(task_id) if isinstance(task_id, str) else task_id
             async with self._session_factory() as db:
                 db.add(AgentExecution(
-                    task_id=task_uuid,
+                    task_id=_exec_task_uuid,
                     agent="lats",
                     status="running",
                     started_at=datetime.now(timezone.utc),
                 ))
                 await db.commit()
-        except Exception:
-            logger.warning("agent_execution_create_failed", task_id=task_id)
+        except Exception as _ae:
+            logger.warning("agent_execution_create_failed", task_id=task_id, error=str(_ae))
 
         # 创建后台任务
         task = asyncio.create_task(
