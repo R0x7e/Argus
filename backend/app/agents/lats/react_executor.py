@@ -219,8 +219,8 @@ async def react_agent_loop(
         current_ep = node.state.current_endpoint or "/"
         budget_result = {"can_continue": True}
         try:
-            if hasattr(context, '_shared_knowledge') and context._shared_knowledge:
-                budget_result = context._shared_knowledge.record_endpoint_step(
+            if hasattr(context, 'shared_knowledge') and context.shared_knowledge:
+                budget_result = context.shared_knowledge.record_endpoint_step(
                     current_ep, had_new_info=(consecutive_no_info == 0 and step_idx > 0)
                 )
         except Exception:
@@ -262,7 +262,7 @@ async def react_agent_loop(
         shared_hints = ""
         try:
             from .shared_knowledge import SharedKnowledge
-            if hasattr(node.state, '_shared_knowledge') and node.state._shared_knowledge:
+            if hasattr(node.state, 'shared_knowledge') and node.state._shared_knowledge:
                 sk = node.state._shared_knowledge
                 shared_hints = sk.format_agent_hints(
                     state.target_url or state.current_endpoint,
@@ -457,7 +457,7 @@ async def react_agent_loop(
 
         # === v2: 记录到共享知识库 ===
         # v2/L4-P4a: 传入 task_id, 异常 emit knowledge_record_failed 而非静默
-        _sk = getattr(context, '_shared_knowledge', None)
+        _sk = getattr(context, 'shared_knowledge', None)
         await _maybe_record_to_knowledge(
             observation, action_str, action_params, node, step_idx,
             shared_knowledge=_sk,

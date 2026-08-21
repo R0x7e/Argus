@@ -1374,7 +1374,7 @@ async def lats_react_execute_node(state: dict) -> dict:
         allowed_hosts=[host],
         # 修复(3.3): 注入共享知识库 — 使端点步数配额检查、
         # 成功向量/WAF 规则/参数记录等跨分支知识共享机制真正生效
-        _shared_knowledge=bb.shared_knowledge if bb else None,
+        shared_knowledge=bb.shared_knowledge if bb else None,
     )
 
     nodes = [tree.get_node(nid) for nid in selected_ids if tree.get_node(nid)]

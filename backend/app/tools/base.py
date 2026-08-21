@@ -50,10 +50,11 @@ class ExecutionContext(BaseModel):
     timeout: int = 30                               # 默认超时秒数
     max_retries: int = 2                            # 最大重试次数
     allowed_hosts: list[str] = Field(default_factory=list)  # 允许访问的主机白名单
-    # 修复(3.3): 共享知识库注入点(显式声明以通过 extra="forbid" 校验)。
+    # 修复(3.3): 共享知识库注入点(公开字段 — pydantic v2 中下划线前缀为私有属性,
+    # 无法经构造函数 kwargs 传入, 会触发 extra_forbidden)。
     # react_executor/graph 在创建 context 时注入, 使端点步数配额、
     # 成功向量/WAF 规则/参数记录等跨分支知识共享机制真正生效。
-    _shared_knowledge: Any = None
+    shared_knowledge: Any = None
 
 
 class BaseTool:
