@@ -436,15 +436,26 @@ class AgentRunner:
 
         async def _sink(finding) -> None:
             try:
+                # 延迟导入(模块级导入会与 _run_graph 内的局部导入重复,
+                # 且避免循环依赖)
+                from app.services.finding_service import FindingService
                 async with self._session_factory() as db:
                     finding_svc = FindingService(db)
                     safe_description = _sanitize_for_db(str(getattr(finding, "description", "")))[:5000]
                     safe_payload = _sanitize_for_db(str(getattr(finding, "payload", "")))[:2000]
                     safe_steps = _sanitize_for_db(getattr(finding, "reproduction_steps", []))
                     safe_evidence = _sanitize_for_db(getattr(finding, "evidence", {}))
+                    # 防御: hypothesis_id 须为合法 UUID, 非法时降级为 None
+                    _h_id = getattr(finding, "hypothesis_id", None)
+                    _h_uuid = None
+                    if _h_id:
+                        try:
+                            _h_uuid = uuid_mod.UUID(str(_h_id))
+                        except (ValueError, TypeError):
+                            _h_uuid = None
                     await finding_svc.create_finding(
                         task_id=task_uuid,
-                        hypothesis_id=uuid_mod.UUID(getattr(finding, "hypothesis_id", None)) if getattr(finding, "hypothesis_id", None) else None,
+                        hypothesis_id=_h_uuid,
                         type=getattr(finding, "type", "unknown"),
                         severity=getattr(finding, "severity", "info"),
                         title=_sanitize_for_db(str(getattr(finding, "title", "未命名发现")))[:500],
