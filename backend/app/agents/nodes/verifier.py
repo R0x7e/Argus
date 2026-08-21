@@ -330,15 +330,18 @@ def _build_http_probe_list(vuln_type: str, target_url: str, hyp, real_params: li
 
     def _inject(url: str, payload: str, param_name: str = None) -> str:
         """Inject payload into URL. Use real param name if available."""
+        # 修复(LC3): 注入值 quote 编码(与 tools 层行为一致, 防框架拒收/截断)
+        from urllib.parse import quote as _quote
+        _safe_payload = _quote(payload)
         if "=" in url:
             base, _ = url.rsplit("=", 1)
-            return f"{base}={payload}"
+            return f"{base}={_safe_payload}"
         separator = "&" if "?" in url else "?"
         if param_name:
-            return f"{url}{separator}{param_name}={payload}"
+            return f"{url}{separator}{param_name}={_safe_payload}"
         # Fallback param name by vuln type
         fallback = "file" if vuln_type in ("lfi", "path_traversal") else "q"
-        return f"{url}{separator}{fallback}={payload}"
+        return f"{url}{separator}{fallback}={_safe_payload}"
 
     if vuln_type in ("lfi", "path_traversal"):
         payloads = [
@@ -506,6 +509,13 @@ def _evaluate_tool_result(vuln_type: str, tool_name: str, result: dict) -> bool:
         return any(ind in body for ind in rce_indicators)
 
     elif vuln_type == "info_disclosure":
+        # 修复(LC6): 登录页特征排除 — 登录表单含 password/token 字段是正常
+        # 页面结构, 非信息泄露。带登录特征的页面不做关键词确认(与 C7 联动)。
+        _body_lower = body.lower()
+        _login_hints = ("login", "sign in", "signin", "请输入密码", "登录",
+                        "user name", "log in")
+        if any(h in _body_lower for h in _login_hints) and len(body) < 20000:
+            return False
         sensitive_patterns = [
             "password", "secret", "api_key", "token", "private_key",
             "phpinfo()", "DOCUMENT_ROOT", "SERVER_ADDR", "DB_PASSWORD",

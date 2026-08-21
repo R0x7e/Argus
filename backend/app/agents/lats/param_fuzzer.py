@@ -91,7 +91,10 @@ def build_fuzz_params(param_name: str) -> list[dict]:
         {"value": "1.0", "purpose": "float"},
         {"value": "-1", "purpose": "negative_integer"},
         {"value": "0", "purpose": "zero"},
-        {"value": f"{param_name}[]=1", "purpose": "array_notation"},
+        # 修复(LC5): array_notation 语义修正 — 原实现把 "name[]=1" 整体当
+        # 注入值, 实际探测无意义。改为参数名数组化(name[])+ 值 1,
+        # 经 param_override 交给调用方(存在时覆盖参数名)。
+        {"value": "1", "purpose": "array_notation", "param_override": f"{param_name}[]"},
         {"value": "true", "purpose": "boolean_true"},
         {"value": "null", "purpose": "null_value"},
         # 错误触发
@@ -194,7 +197,9 @@ async def fuzz_endpoint_for_params(
         responses = []
         sep = "&" if "?" in url else "?"
         for case in fuzz_cases[:10]:  # 每参数最多 10 个 fuzz case
-            test_url = f"{url}{sep}{pname}={case['value']}"
+            # 修复(LC5): 支持 param_override(array_notation 用 name[] 作参数名)
+            _pname = case.get("param_override", pname)
+            test_url = f"{url}{sep}{_pname}={case['value']}"
             r = await tool.execute({"url": test_url, "method": "GET"}, context)
             responses.append({
                 "value": case["value"],

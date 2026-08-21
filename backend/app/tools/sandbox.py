@@ -8,6 +8,8 @@ MVP 阶段使用 subprocess + timeout 方案，不涉及 Docker 容器隔离。
 
 import asyncio
 import logging
+import os
+import signal
 import time
 from typing import Optional
 
@@ -70,11 +72,15 @@ class SandboxExecutor:
 
         try:
             # 创建异步子进程
+            # 修复(LC4): start_new_session 使子进程成为进程组组长,
+            # 超时 killpg 强杀整组(含子进程派生的孙进程, 如 nmap 等)。
+            # 原实现 process.kill() 只杀主进程, 残留进程继续占用资源。
             process = await asyncio.create_subprocess_exec(
                 *command,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 cwd=cwd,
+                start_new_session=True,
             )
 
             try:
@@ -84,15 +90,15 @@ class SandboxExecutor:
                     timeout=timeout,
                 )
             except asyncio.TimeoutError:
-                # 超时：强制终止进程
+                # 超时：强杀整个进程组
                 timed_out = True
                 logger.warning("命令执行超时，强制终止: %s", cmd_str)
                 try:
-                    process.kill()
+                    os.killpg(process.pid, signal.SIGKILL)
                     # 等待进程完全退出，避免僵尸进程
                     await process.wait()
-                except ProcessLookupError:
-                    pass  # 进程已退出
+                except (ProcessLookupError, PermissionError):
+                    pass  # 进程已退出或无权限
                 stdout_bytes = b""
                 stderr_bytes = b"Process killed due to timeout"
 

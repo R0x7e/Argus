@@ -253,14 +253,17 @@ async def _execute_inject(params: dict, context: ExecutionContext, registry, sta
                 status_diff = status != bl_status
                 time_diff = time_ms - bl_time
 
-                if status_diff or abs(len_diff) > 10 or abs(time_diff) > 1000:
+                # 修复(LC2): 基线差异阈值 1000→2000ms — 非时间 payload 的基线差异仅为
+                # 提示性标记, 网络波动 >1s 常见, 原阈值误触发频繁。
+                # 时间型确认仍走独立的 (time-baseline)>3000 判定(2.3), 不受影响。
+                if status_diff or abs(len_diff) > 10 or abs(time_diff) > 2000:
                     obs_baseline_diff = True
                     parts = []
                     if status_diff:
                         parts.append(f"status {bl_status}→{status}")
                     if abs(len_diff) > 10:
                         parts.append(f"len_diff {len_diff}")
-                    if abs(time_diff) > 1000:
+                    if abs(time_diff) > 2000:
                         parts.append(f"time_diff {time_diff}ms")
                     baseline_diff_info = f" | BASELINE_DIFF: {', '.join(parts)}"
                     # 内容指纹比较

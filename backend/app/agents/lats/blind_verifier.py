@@ -30,7 +30,10 @@ class BlindVerifier:
     """统一盲漏洞验证器 — 对所有漏洞类型提供旁路检测"""
 
     # ── 时间盲注配置 ──
-    TIME_THRESHOLD_MS: int = 3000
+    # 修复(LC1): 阈值 3000→2500ms — 对 SLEEP(3)=3000ms 载荷原为零 margin,
+    # 网络抖动即漏报。保留 500ms margin; 配合 actions/框架的基线 diff 判定
+    # (2.3) 防慢服务器误报。
+    TIME_THRESHOLD_MS: int = 2500
     TIME_ANOMALY_CONFIDENCE: float = 0.85
 
     # ── 布尔盲注配置 ──

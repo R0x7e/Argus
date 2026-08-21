@@ -268,8 +268,11 @@ class SSRFDetectorTool(BaseTool):
         try:
             _headers = headers or {}
             if method == "GET":
+                # 修复(LC3): 注入值 quote 编码(原样拼接含空格/特殊字符时
+                # 部分框架/网关会拒收或截断, 造成不可预测假阴性)
+                from urllib.parse import quote as _quote
                 separator = "&" if "?" in url else "?"
-                full_url = f"{url}{separator}{param}={value}"
+                full_url = f"{url}{separator}{param}={_quote(value)}"
                 return await client.get(full_url, headers=_headers)
             else:
                 data = {param: value}
