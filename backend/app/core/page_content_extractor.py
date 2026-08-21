@@ -112,7 +112,7 @@ class PageExtractionStrategy(ABC):
         action_pattern = re.compile(r'action=["\']([^"\']*)["\']', re.IGNORECASE)
         method_pattern = re.compile(r'method=["\']([^"\']+)["\']', re.IGNORECASE)
         input_pattern = re.compile(
-            r'<(?:input|textarea|select)[^>]*name=["\']([^"\']+)["\']',
+            r'<(?:input|textarea|select|button)\b[^>]*\bname=(?:"([^"]*)"|\'([^\']*)\'|([^\s>/]+))',  # 修复(LA2): 引号/无引号 name, 支持 button
             re.IGNORECASE,
         )
         type_pattern = re.compile(r'type=["\']([^"\']+)["\']', re.IGNORECASE)

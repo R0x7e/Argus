@@ -172,7 +172,7 @@ def _extract_smart_body_snippets(html: str, max_snippets: int = 8) -> list[str]:
     # 2. 提取包含 input/textarea/select 的区域 (非 form 内的)
     if len(snippets) < max_snippets:
         for m in re.finditer(
-            r'(<(?:input|textarea|select)[^>]*name=["\'][^"\']+["\'][^>]*>)', html, re.I
+            r'(<(?:input|textarea|select|button)\b[^>]*\bname=(?:"[^"]*"|\'[^\']*\'|[^\s>/]+)[^>]*>)', html, re.I  # 修复(LA2): 支持无引号 name + button
         ):
             snippet = m.group(0)[:300]
             if snippet not in str(snippets):
@@ -244,7 +244,7 @@ def _extract_forms(html: str) -> list[dict]:
         re.IGNORECASE | re.DOTALL,
     )
     input_pattern = re.compile(
-        r'<(?:input|textarea|select)[^>]*name=["\']([^"\']+)["\']',
+        r'<(?:input|textarea|select|button)\b[^>]*\bname=(?:"([^"]*)"|\'([^\']*)\'|([^\s>/]+))',  # 修复(LA2): 引号/无引号 name, 支持 button
         re.IGNORECASE,
     )
     method_pattern = re.compile(r'method=["\']([^"\']+)["\']', re.IGNORECASE)

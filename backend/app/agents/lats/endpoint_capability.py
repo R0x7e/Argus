@@ -300,13 +300,29 @@ async def get_endpoint_capability(
             resp = await client.get(full_url)
             elapsed_ms = int((_time.monotonic() - start) * 1000)
 
+            # 修复(LA1): 重定向跟随 — 目标整体 301/302 迁移(http→https)时,
+            # 原实现所有端点判 redirect(仅 open_redirect/auth_bypass), 注入面全灭。
+            # 跟随一次重定向取最终可达性; 初始 Location 保留供 open_redirect 判定。
+            _status = resp.status_code
+            if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
+                try:
+                    _final = await client.get(full_url, follow_redirects=True)
+                    _status = _final.status_code
+                except Exception:
+                    pass
+
             body = resp.text[:10000]
             content_type = resp.headers.get("content-type", "")
             server = resp.headers.get("server", "")
             powered_by = resp.headers.get("x-powered-by", "")
 
-            # 构建带真实 HTTP 数据的 capability
-            cap = _classify_capability(path, resp.status_code, body, content_type)
+            # 构建带真实 HTTP 数据的 capability(用最终状态判定可达性)
+            cap = _classify_capability(path, _status, body, content_type)
+            # 修复(LA3): 截断前在完整 body 判定表单存在 — _classify_capability
+            # 接收的是截断后 body(10000 字符), 长页尾部的 <form> 会被截掉
+            # 导致 has_forms=False(动态页/可注入性误判)。
+            if resp.text and re.search(r'<form[\s>]', resp.text, re.I):
+                cap.has_forms = True
             cap.response_time_ms = elapsed_ms
             cap.full_url = full_url
             cap.server_header = server

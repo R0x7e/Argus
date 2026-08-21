@@ -508,11 +508,20 @@ async def _prevalidate_endpoint(
             start = _time.monotonic()
             resp = await client.get(full_url)
             elapsed_ms = int((_time.monotonic() - start) * 1000)
-            result["status"] = resp.status_code
+            # 修复(LA1): 重定向跟随 — 与 endpoint_capability 一致, http→https
+            # 迁移目标的端点按最终可达状态参与判定。
+            _status = resp.status_code
+            if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
+                try:
+                    _final = await client.get(full_url, follow_redirects=True)
+                    _status = _final.status_code
+                except Exception:
+                    pass
+            result["status"] = _status
             result["response_time_ms"] = elapsed_ms
             result["content_type"] = resp.headers.get("content-type", "")
             result["accessibility"] = _ENDPOINT_ACCESSIBILITY.get(
-                resp.status_code, "unknown"
+                _status, "unknown"
             )
             # 检测是否含表单
             if resp.status_code == 200 and "text/html" in (resp.headers.get("content-type", "")):
