@@ -89,6 +89,16 @@ async def load_active_provider() -> ProviderConfig | None:
                 default_model=provider.default_model,
             )
     except Exception as e:
+        # 修复(5.2): 异常细分 — 解密失败(如 JWT_SECRET 轮换)必须显式抛错,
+        # 不可静默降级成 MOCK 模式(会以假 AI 跑完整扫描)。
+        from cryptography.fernet import InvalidToken
+        _msg = str(e).lower()
+        if isinstance(e, InvalidToken) or "decrypt" in _msg or "invalid token" in _msg:
+            logger.error(
+                "API Key 解密失败(可能 JWT_SECRET 已轮换导致已存密钥不可解), "
+                "拒绝静默降级: %s", e,
+            )
+            raise
         logger.warning("从数据库加载 LLM 供应商失败，将使用环境变量: %s", e)
         return None
 
@@ -116,47 +126,71 @@ class LLMClient:
         self.token_budget = token_budget
         self._initialized = False
         self._mock_mode = False
+        # 修复(5.3): 初始化并发锁 — 首个周期 ReactExecutorPool 并发调用
+        # 同一新客户端时, 原实现置位过早导致其余并发调用跳过初始化,
+        # _provider_config 仍为 None → assert 崩溃, 首次批量 ReAct 全部失效
+        import asyncio
+        self._init_lock = asyncio.Lock()
 
     async def _ensure_initialized(self) -> None:
         """延迟初始化：首次调用时加载供应商配置"""
         if self._initialized:
             return
-        self._initialized = True
+        # 修复(5.3): 锁 + 双重检查, 初始化完成后才置位
+        async with self._init_lock:
+            if self._initialized:
+                return
 
-        if self._provider_config:
-            self._mock_mode = False
-            return
+            if self._provider_config:
+                self._mock_mode = False
+                return
 
-        # 尝试从 DB 加载
-        db_provider = await load_active_provider()
-        if db_provider:
-            self._provider_config = db_provider
-            if db_provider.default_model:
-                # 非 Anthropic 供应商: fallback 使用同一模型 (避免不支持的 claude-haiku-4-5)
-                fb_model = None if db_provider.provider_type == "anthropic" else db_provider.default_model
-                self.model_router.update_default_model(db_provider.default_model, fallback_model=fb_model)
-            logger.info(
-                "使用数据库配置的 LLM 供应商: %s (%s)",
-                db_provider.provider_type,
-                db_provider.default_model or "default",
-            )
-            self._mock_mode = False
-            return
+            # 尝试从 DB 加载
+            db_provider = await load_active_provider()
+            if db_provider:
+                self._provider_config = db_provider
+                if db_provider.default_model:
+                    # 非 Anthropic 供应商: fallback 使用同一模型 (避免不支持的 claude-haiku-4-5)
+                    fb_model = None if db_provider.provider_type == "anthropic" else db_provider.default_model
+                    self.model_router.update_default_model(db_provider.default_model, fallback_model=fb_model)
+                logger.info(
+                    "使用数据库配置的 LLM 供应商: %s (%s)",
+                    db_provider.provider_type,
+                    db_provider.default_model or "default",
+                )
+                self._mock_mode = False
+                self._initialized = True
+                return
 
-        # 回退到环境变量
-        env_key = self._explicit_api_key or os.environ.get("ANTHROPIC_API_KEY", "")
-        if env_key:
-            self._provider_config = ProviderConfig(
-                provider_type="anthropic",
-                api_key=env_key,
-            )
-            self._mock_mode = False
-        else:
-            self._mock_mode = True
-            logger.warning(
-                "⚠️ 未配置任何 LLM 供应商且 ANTHROPIC_API_KEY 未设置，"
-                "LLM 客户端将运行在 MOCK 模式。"
-            )
+            # 回退到环境变量
+            env_key = self._explicit_api_key or os.environ.get("ANTHROPIC_API_KEY", "")
+            if env_key:
+                self._provider_config = ProviderConfig(
+                    provider_type="anthropic",
+                    api_key=env_key,
+                )
+                self._mock_mode = False
+            else:
+                self._mock_mode = True
+                logger.warning(
+                    "⚠️ 未配置任何 LLM 供应商且 ANTHROPIC_API_KEY 未设置，"
+                    "LLM 客户端将运行在 MOCK 模式。"
+                )
+                # 修复(5.2): mock 模式显式化 — 向任务事件流发出警告,
+                # 前端可见(此前静默降级, 扫描结果以假 AI 决策产出却无标识)
+                tid = getattr(self, '_current_task_id', '') or ''
+                if tid:
+                    try:
+                        import asyncio
+                        from app.agents.emit import emit
+                        asyncio.ensure_future(emit(
+                            tid, "system", "llm_mock_warning",
+                            {"content": "⚠️ LLM 运行在 MOCK 模式: 未配置 LLM 供应商且无 API Key,"
+                                        " Agent 决策为模拟数据, 请前往系统设置配置 AI 供应商"},
+                        ))
+                    except Exception:
+                        pass
+            self._initialized = True
 
     async def call(
         self,
@@ -298,6 +332,11 @@ class LLMClient:
 
     def _create_llm_instance(self, config: ProviderConfig, model_id: str):
         """根据供应商类型创建对应的 LangChain LLM 实例"""
+        # 修复(5.1): 显式超时 — ChatOpenAI 默认 timeout=None 会无限挂起,
+        # 一次连接挂起即可拖死整个任务。超时可经 LLM_TIMEOUT_SECONDS 配置。
+        from app.config import get_settings
+        _timeout = get_settings().LLM_TIMEOUT_SECONDS
+
         if config.provider_type == "anthropic":
             from langchain_anthropic import ChatAnthropic
 
@@ -306,6 +345,7 @@ class LLMClient:
                 api_key=config.api_key,
                 max_tokens=4096,
                 temperature=0.1,
+                timeout=_timeout,
             )
         else:
             # OpenAI 兼容接口（OpenAI / DeepSeek / Qwen / Zhipu / Custom）
@@ -316,6 +356,7 @@ class LLMClient:
                 "api_key": config.api_key,
                 "max_tokens": 4096,
                 "temperature": 0.1,
+                "timeout": _timeout,
             }
             if config.base_url:
                 kwargs["base_url"] = config.base_url

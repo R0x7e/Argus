@@ -81,6 +81,10 @@ class Settings(BaseSettings):
     # 任务执行全局超时（秒）
     TASK_TIMEOUT_SECONDS: int = 3600
 
+    # LLM 单次调用超时（秒）— 修复(5.1): ChatAnthropic/ChatOpenAI 默认无超时,
+    # LLM 挂起会拖死整个任务直到全局超时
+    LLM_TIMEOUT_SECONDS: int = 30
+
     @model_validator(mode="after")
     def validate_security_settings(self) -> "Settings":
         """启动时校验安全配置，非 DEBUG 模式下拒绝使用不安全的默认值"""
