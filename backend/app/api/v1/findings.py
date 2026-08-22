@@ -59,6 +59,8 @@ async def list_findings(
         return ApiResponse(data=paginated)
     except ArgusBaseError:
         raise
+    except HTTPException:
+        raise
     except Exception as e:
         logger.exception("查询漏洞列表失败: %s", str(e))
         raise HTTPException(status_code=500, detail="查询漏洞列表时发生内部错误")
@@ -80,6 +82,8 @@ async def get_finding(
         finding = await service.get_finding(finding_id)
         return ApiResponse(data=FindingResponse.model_validate(finding))
     except ArgusBaseError:
+        raise
+    except HTTPException:
         raise
     except Exception as e:
         logger.exception("获取漏洞详情失败: %s", str(e))
@@ -103,6 +107,8 @@ async def update_finding(
         finding = await service.update_finding(finding_id, data)
         return ApiResponse(message="漏洞信息更新成功", data=FindingResponse.model_validate(finding))
     except ArgusBaseError:
+        raise
+    except HTTPException:
         raise
     except Exception as e:
         logger.exception("更新漏洞失败: %s", str(e))

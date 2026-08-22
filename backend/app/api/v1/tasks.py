@@ -55,6 +55,8 @@ async def create_task(
         )
     except ArgusBaseError:
         raise
+    except HTTPException:
+        raise
     except Exception as e:
         logger.exception("创建任务失败: %s", str(e))
         raise HTTPException(status_code=500, detail="创建任务时发生内部错误")
@@ -83,6 +85,8 @@ async def list_tasks(
         return ApiResponse(data=paginated)
     except ArgusBaseError:
         raise
+    except HTTPException:
+        raise
     except Exception as e:
         logger.exception("查询任务列表失败: %s", str(e))
         raise HTTPException(status_code=500, detail="查询任务列表时发生内部错误")
@@ -102,6 +106,8 @@ async def get_task(
         task = await service.get_task(task_id)
         return ApiResponse(data=TaskResponse.model_validate(task))
     except ArgusBaseError:
+        raise
+    except HTTPException:
         raise
     except Exception as e:
         logger.exception("获取任务详情失败: %s", str(e))
@@ -125,6 +131,8 @@ async def update_task(
         raise
     except HTTPException:
         raise
+    except HTTPException:
+        raise
     except Exception as e:
         logger.exception("更新任务失败: %s", str(e))
         raise HTTPException(status_code=500, detail="更新任务时发生内部错误")
@@ -143,6 +151,8 @@ async def delete_task(
         await service.delete_task(task_id)
         return ApiResponse(message="任务删除成功")
     except ArgusBaseError:
+        raise
+    except HTTPException:
         raise
     except HTTPException:
         raise
@@ -186,6 +196,8 @@ async def start_task(
         raise
     except HTTPException:
         raise
+    except HTTPException:
+        raise
     except Exception as e:
         logger.exception("启动任务失败: %s", str(e))
         raise HTTPException(status_code=500, detail="启动任务时发生内部错误")
@@ -213,6 +225,8 @@ async def pause_task(
         raise
     except HTTPException:
         raise
+    except HTTPException:
+        raise
     except Exception as e:
         logger.exception("暂停任务失败: %s", str(e))
         raise HTTPException(status_code=500, detail="暂停任务时发生内部错误")
@@ -237,6 +251,8 @@ async def resume_task(
 
         return ApiResponse(message="任务已恢复", data=TaskResponse.model_validate(task))
     except ArgusBaseError:
+        raise
+    except HTTPException:
         raise
     except HTTPException:
         raise
@@ -275,6 +291,8 @@ async def terminate_task(
         task = await service.get_task(task_id)
         return ApiResponse(message="任务终止中", data=TaskResponse.model_validate(task))
     except ArgusBaseError:
+        raise
+    except HTTPException:
         raise
     except HTTPException:
         raise

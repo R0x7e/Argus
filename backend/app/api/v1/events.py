@@ -66,6 +66,8 @@ async def list_events(
         return ApiResponse(data=paginated)
     except ArgusBaseError:
         raise
+    except HTTPException:
+        raise
     except Exception as e:
         logger.exception("查询事件列表失败: %s", str(e))
         raise HTTPException(status_code=500, detail="查询事件列表时发生内部错误")
