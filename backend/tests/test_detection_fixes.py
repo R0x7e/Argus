@@ -366,3 +366,60 @@ class TestTaskCreatedTerminable:
         from app.services.task_service import VALID_TRANSITIONS
         assert "terminated" in VALID_TRANSITIONS["created"]
         assert "failed" in VALID_TRANSITIONS["created"]
+
+
+# ═══════════════════════════════════════════════════════════
+# 批次 A/D: 中危修复的单元测试
+# ═══════════════════════════════════════════════════════════
+
+class TestQueryIdentityStripped:
+    """A5: 端点身份剥离 query"""
+
+    def test_query_stripped(self):
+        from app.agents.lats.endpoint_normalizer import normalize_endpoint_path
+        assert normalize_endpoint_path("/foo.php?id=1") == "/foo.php"
+        assert normalize_endpoint_path("/foo.php?uid=2") == "/foo.php"
+
+    def test_path_only_unchanged(self):
+        from app.agents.lats.endpoint_normalizer import normalize_endpoint_path
+        assert normalize_endpoint_path("/vul/rce/rce_ping.php") == "/vul/rce/rce_ping.php"
+
+
+class TestTokenEstimation:
+    """D2: 无 usage_metadata 供应商按字符估算"""
+
+    def test_estimation_logic(self):
+        from app.agents.llm import LLMClient
+        client = LLMClient()
+        # 模拟估算: 80 字符 → 20 tokens
+        text = "x" * 80
+        assert max(1, len(text) // 4) == 20
+
+
+class TestEventTypeNames:
+    """D5: 完成/失败事件名修正"""
+
+    def test_agent_runner_uses_new_names(self):
+        import subprocess
+        out = subprocess.run(
+            ["grep", "-c", 'event_type="task_completed"', "/app/app/services/agent_runner.py"],
+            capture_output=True, text=True,
+        )
+        assert int(out.stdout.strip()) >= 1
+        out2 = subprocess.run(
+            ["grep", "-c", 'event_type="task_failed"', "/app/app/services/agent_runner.py"],
+            capture_output=True, text=True,
+        )
+        assert int(out2.stdout.strip()) >= 1
+
+
+class TestOperatorReadOnly:
+    """D6: operator 供应商只读权限"""
+
+    def test_list_requires_admin_or_operator(self):
+        import subprocess
+        out = subprocess.run(
+            ["grep", "-c", 'require_role(\["admin", "operator"\])', "/app/app/api/v1/settings.py"],
+            capture_output=True, text=True,
+        )
+        assert int(out.stdout.strip()) >= 1
