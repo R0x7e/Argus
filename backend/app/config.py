@@ -88,6 +88,10 @@ class Settings(BaseSettings):
     # 修复(LD7): Cookie secure 标志(生产 HTTPS 环境应设 True)
     COOKIE_SECURE: bool = False
 
+    # 修复(A7): 子域名枚举/端口扫描可选启用(默认关闭, 避免默认行为变化)。
+    # 开启时 SRC 模式下执行, 结果仅记录 hints 不自动并入攻击面(防误扫)。
+    RECON_ENABLE_SUBDOMAIN_PORT: bool = False
+
     @model_validator(mode="after")
     def validate_security_settings(self) -> "Settings":
         """启动时校验安全配置，非 DEBUG 模式下拒绝使用不安全的默认值"""

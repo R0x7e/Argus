@@ -138,6 +138,14 @@ async def build_attack_surface(
             _ap = _pu(action)
             if target_url and _pu(target_url).netloc == _ap.netloc:
                 action = _ap.path or "/"
+        # 修复(A1): 相对路径表单 action(如 action="login.php")做 urljoin —
+        # 原实现直接作为 path 进入 normalizer, 无前导 "/" 的路径被丢弃,
+        # 连带表单参数一起丢失(PHP 应用"相对当前目录提交"非常常见)。
+        if action and not action.startswith("/") and not action.startswith("http") and target_url:
+            from urllib.parse import urljoin as _uj
+            _joined = _uj(target_url, action)
+            from urllib.parse import urlparse as _ujp
+            action = _ujp(_joined).path or "/"
         raw_endpoints.append({
             "path": action,
             "source": "form",
@@ -343,7 +351,33 @@ async def build_attack_surface(
 
     paths_to_probe = [ep["path"] for ep in sorted_eps[:max_probe]]
     if paths_to_probe:
-        tasks = [get_endpoint_capability(p, target_url) for p in paths_to_probe]
+        # 修复(A3): 探测质量三合一 —
+        # 1) 并发 50→15(信号量): 降低 WAF/限流触发风险
+        # 2) timeout 5s→15s(参数化): 慢速目标不再被静默剔除
+        # 3) 超时重试 1 次 + 结果写 LRU 缓存(graph 预验证复用, 消除重复探测)
+        _probe_sem = asyncio.Semaphore(15)
+
+        async def _probe_with_sem(path):
+            async with _probe_sem:
+                cap = await get_endpoint_capability(path, target_url, timeout=15.0)
+                if cap.accessibility != "timeout":
+                    try:
+                        from app.agents.lats.endpoint_capability import cache_capability
+                        cache_capability(target_url, path, cap)
+                    except Exception:
+                        pass
+                    return cap
+                # 超时重试 1 次
+                cap = await get_endpoint_capability(path, target_url, timeout=15.0)
+                if cap.accessibility != "timeout":
+                    try:
+                        from app.agents.lats.endpoint_capability import cache_capability
+                        cache_capability(target_url, path, cap)
+                    except Exception:
+                        pass
+                return cap
+
+        tasks = [_probe_with_sem(p) for p in paths_to_probe]
         caps = await asyncio.gather(*tasks, return_exceptions=True)
 
         validated = []

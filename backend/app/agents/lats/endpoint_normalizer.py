@@ -115,6 +115,12 @@ def normalize_endpoint_path(raw_path: str) -> str | None:
     if len(path) > 300:
         return None
 
+    # 修复(A5): 端点身份剥离 query — query 仅作参数线索, 不参与端点身份。
+    # 同一处理器不同参数(/foo.php?id=1 与 /foo.php?uid=2)合并为同一端点,
+    # 避免攻击面分裂稀释预算; 参数由 builder 按 path 合并保留。
+    if "?" in path:
+        path = path.split("?", 1)[0]
+
     # Step 5 (v2/L0-P0a): 折叠 . 与 .. 段 — 治 R3 bogus 相对路径端点渗透。
     # 旧实现不折叠 .., 导致 rce_ping.php/../../vul/sqli.php 这类端点原样保留。
     folded = _fold_dot_segments(path)

@@ -749,17 +749,50 @@ async def lats_init_tree_node(state: dict) -> dict:
     endpoint_meta_cache: dict[str, dict] = {}
     if scan_mode == "full_site":
         endpoints_raw = attack_surface.get("endpoints", [])
-        paths_to_validate = set()
-        for ep in endpoints_raw:
-            path = ep if isinstance(ep, str) else ep.get("path", "")
-            if path and path not in paths_to_validate:
-                paths_to_validate.add(path)
+        # 修复(A6): 有序去重(dict.fromkeys)替代 set — set 迭代顺序随 hash 种子
+        # 变化, [:60] 任意截断导致 dir_scan 端点生存取决于运行顺序。
+        # 同时按来源优先级排序: target_url > form > link_* > crawled_page > dir_scan > param_url。
+        _SRC_PRIORITY = {
+            "target_url": 0, "form": 1, "param_url": 2, "pce_param": 2,
+            "link_vuln": 3, "link_auth": 3, "link_info": 3, "crawled_page": 4,
+            "crawlergo": 4, "recursive_crawl": 4, "deep_crawl": 4, "dir_scan": 5,
+        }
+
+        def _src_key(ep) -> int:
+            if isinstance(ep, dict):
+                return _SRC_PRIORITY.get(str(ep.get("source", "")), 6)
+            return 6
+
+        paths_to_validate = list(dict.fromkeys(
+            ep if isinstance(ep, str) else ep.get("path", "")
+            for ep in endpoints_raw if ep
+        ))
+        paths_to_validate = [p for p in paths_to_validate if p]
+        paths_to_validate.sort(key=lambda p: (
+            _src_key(next((e for e in endpoints_raw if (e if isinstance(e, str) else e.get("path", "")) == p), "")),
+            p,
+        ))
         # 限制预验证数量
-        paths_list = list(paths_to_validate)[:60]
+        paths_list = paths_to_validate[:60]
         if paths_list:
-            logger.info("P1: 预验证 %d 个端点...", len(paths_list))
+            # 修复(A3): 复用 builder 阶段写入的能力缓存, 命中端点跳过重复探测
+            from app.agents.lats.endpoint_capability import get_cached_capability
+            to_probe = []
+            for p in paths_list:
+                _cached = get_cached_capability(target_url, p)
+                if _cached is not None:
+                    endpoint_meta_cache[p] = {
+                        "accessibility": _cached.accessibility,
+                        "status": _cached.response_status,
+                        "content_type": getattr(_cached, "content_type", ""),
+                        "has_forms": getattr(_cached, "has_forms", False),
+                    }
+                else:
+                    to_probe.append(p)
+            logger.info("P1: 预验证 %d 个端点(缓存命中 %d)...", len(paths_list),
+                        len(paths_list) - len(to_probe))
             import asyncio as _asyncio_pre
-            tasks = [_prevalidate_endpoint(p, target_url) for p in paths_list]
+            tasks = [_prevalidate_endpoint(p, target_url) for p in to_probe]
             results = await _asyncio_pre.gather(*tasks, return_exceptions=True)
             for path, result in zip(paths_list, results):
                 if isinstance(result, dict):

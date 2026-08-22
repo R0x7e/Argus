@@ -387,6 +387,8 @@ async def _run_reconnaissance(state: VulnHuntState) -> dict:
         "subdomains": [],
         "open_ports": [],
         "directories": [],
+        # 修复(A7): 子域名/端口侦察 hints(可选侦察结果存放处)
+        "hints": {},
         "homepage_info": {},
         "crawled_pages": [],
         "parameters": [],
@@ -425,6 +427,43 @@ async def _run_reconnaissance(state: VulnHuntState) -> dict:
         recon_results["directories"] = [p.get("path", p) if isinstance(p, dict) else p for p in found_paths]
         recon_results["tools_run"].append("dir_scan")
         recon_results["tool_health"]["dir_scan"] = "ok"
+
+        # 修复(A4): Swagger/OpenAPI 文档解析 — dir_scan 命中的 API 文档
+        # 此前只作普通端点进入攻击面, 从不解析其 paths 提取子端点。
+        # 解析出的子端点并入 all_links, 复用 1.3 的 crawled_urls 通道。
+        try:
+            from app.tools.api_doc_parser import parse_openapi_spec
+            _api_docs = [p for p in recon_results["directories"]
+                         if p.rstrip("/").lower().endswith(
+                             ("swagger.json", "openapi.json", "swagger.yaml", "openapi.yaml"))]
+            _crawled_urls = recon_results["homepage_info"].setdefault("crawled_urls", [])
+            for _doc_path in _api_docs[:3]:
+                _doc_url = _doc_path if _doc_path.startswith("http") else _doc_path
+                _spec_resp = await _run_recon_tool("http_request", {"url": _doc_url}, context)
+                if isinstance(_spec_resp, dict) and _spec_resp.get("success"):
+                    for _sub in parse_openapi_spec(_spec_resp.get("body", ""))[:30]:
+                        if _sub.startswith("/") and _sub not in all_links:
+                            all_links.append(_sub)
+                            _crawled_urls.append({"url": _sub, "source": "openapi"})
+                            logger.info("OpenAPI 解析出端点: %s", _sub)
+        except Exception as e:
+            logger.debug("OpenAPI 解析失败(非致命): %s", str(e))
+
+        # 修复(A4): JS bundle 端点提取 — 与 Katana JS 分析互补的本地管线。
+        # 从已发现链接中取 .js 资源(最多 5 个)抓取并提取内嵌 API 路径。
+        try:
+            from app.tools.js_endpoint_extractor import extract_endpoints_from_source
+            _crawled_urls = recon_results["homepage_info"].setdefault("crawled_urls", [])
+            _js_candidates = [u for u in all_links if isinstance(u, str) and u.lower().endswith(".js")][:5]
+            for _js_url in _js_candidates:
+                _js_resp = await _run_recon_tool("http_request", {"url": _js_url}, context)
+                if isinstance(_js_resp, dict) and _js_resp.get("success"):
+                    for _ep in extract_endpoints_from_source(_js_resp.get("body", ""))[:20]:
+                        if _ep.startswith("/") and _ep not in all_links:
+                            all_links.append(_ep)
+                            _crawled_urls.append({"url": _ep, "source": "js_bundle"})
+        except Exception as e:
+            logger.debug("JS 端点提取失败(非致命): %s", str(e))
     elif isinstance(dir_result, dict):
         recon_results["errors"].append(f"dir_scan: {dir_result.get('error', 'unknown')}")
         recon_results["tool_health"]["dir_scan"] = f"failed:{dir_result.get('error', 'unknown')[:40]}"
@@ -550,6 +589,25 @@ async def _run_reconnaissance(state: VulnHuntState) -> dict:
     if isinstance(homepage_result, dict) and homepage_result.get("success"):
         recon_results["tools_run"].append("http_request")
 
+    # 修复(A7): 子域名枚举/端口扫描 — 默认关闭(配置开关), 开启时在 SRC
+    # 模式执行, 结果仅记录 hints 不自动并入攻击面(避免对邻近端口误扫)。
+    try:
+        from app.config import get_settings as _gs
+        if _gs().RECON_ENABLE_SUBDOMAIN_PORT:
+            _t_parsed = urlparse(target_url)
+            _sd = await _run_recon_tool(
+                "subdomain_enum", {"domain": _t_parsed.netloc}, context)
+            if isinstance(_sd, dict) and _sd.get("success"):
+                recon_results["hints"]["subdomains"] = _sd.get("subdomains", [])[:10]
+            _ps = await _run_recon_tool(
+                "port_scan", {"host": _t_parsed.hostname, "ports": "80,443,8080,8443"}, context)
+            if isinstance(_ps, dict) and _ps.get("success"):
+                recon_results["hints"]["web_ports"] = _ps.get("open_ports", [])[:5]
+            recon_results["tools_run"].append("subdomain_port_recon")
+            logger.info("子域名/端口侦察完成 (配置开启)")
+    except Exception as e:
+        logger.debug("子域名/端口侦察失败(非致命): %s", str(e))
+
     logger.info("首页提取完成: %d links, %d forms, %d params (categorized: %s)",
                 len(all_links), len(all_forms), len(all_params),
                 {cat: len(items) for cat, items in categorized.items()})
@@ -631,7 +689,9 @@ async def _run_reconnaissance(state: VulnHuntState) -> dict:
             # urljoin 会正确处理 . / .. / 当前 path。
             from urllib.parse import urljoin
             full_url = urljoin(target_url, link)
-        if base_parsed.netloc not in full_url:
+        # 修复(A2): 精确 netloc 校验替换子串匹配 — 原 `netloc not in full_url`
+        # 会放行 target.attacker.com(子串逃逸)与同 hostname 不同端口。
+        if urlparse(full_url).netloc != base_parsed.netloc:
             continue
         if re.search(r'\.(css|js|png|jpg|jpeg|gif|svg|ico|woff|ttf|pdf|zip)$', full_url, re.I):
             continue
