@@ -82,7 +82,7 @@ async def _generate_recommendations(findings: list, target_profile: dict, task_i
             "description": f.description[:200],
         })
 
-    llm = _get_llm_client(state.get("task_id", "") if isinstance(state, dict) else getattr(state, "task_id", ""))  # 修复(D1)
+    llm = _get_llm_client(task_id)  # 修复(D1): 此函数无 state 参数, 用 task_id 取任务级 LLM
     messages = [
         {"role": "system", "content": (
             "你是一个安全顾问，请基于漏洞发现列表生成简洁的修复建议。\n"
