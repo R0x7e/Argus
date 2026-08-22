@@ -423,3 +423,84 @@ class TestOperatorReadOnly:
             capture_output=True, text=True,
         )
         assert int(out.stdout.strip()) >= 1
+
+
+# ═══════════════════════════════════════════════════════════
+# 批次 F: 漏洞挖掘能力修复的单元测试
+# ═══════════════════════════════════════════════════════════
+
+class TestLevel0DirectConfirm:
+    """F1.1: Level0 确定性信号直接确认 + 基线守卫"""
+
+    async def _probe(self, inject_body, baseline_body, payload=";id"):
+        """构造 QuickProber 并执行 _try_direct_confirm"""
+        from app.agents.lats.multi_level_prober import ProbeResult, QuickProber
+        prober = QuickProber()
+        r = ProbeResult(node_id="n1", endpoint="/x.php", param="cmd", vuln_type="rce")
+        prober._try_direct_confirm(r, inject_body, baseline_body, payload)
+        return r
+
+    def test_uid_reflection_confirmed(self):
+        """注入后 uid= 出现且基线无 → 直接确认"""
+        import asyncio
+        r = asyncio.run(self._probe(
+            "uid=1000(x) gid=1000(x) groups=1000(x)", "<html>normal</html>"))
+        assert r.confirmed
+        assert r.confirmed_finding["type"] == "rce"
+        assert r.confirmed_finding["evidence_obj"]["tool_verified"] is True
+
+    def test_baseline_guard(self):
+        """基线已含特征(页面自带) → 不确认"""
+        import asyncio
+        r = asyncio.run(self._probe(
+            "uid=1000(x) page content", "code example: uid=1000(x) doc"))
+        assert not r.confirmed
+
+    def test_no_signal_not_confirmed(self):
+        """无信号 → 不确认"""
+        import asyncio
+        r = asyncio.run(self._probe("<html>no signal</html>", "<html>normal</html>"))
+        assert not r.confirmed
+
+    def test_sql_error_confirmed(self):
+        """SQL 错误特征 → 直接确认"""
+        from app.agents.lats.multi_level_prober import ProbeResult, QuickProber
+        import asyncio
+
+        async def _run():
+            prober = QuickProber()
+            r = ProbeResult(node_id="n1", endpoint="/sqli.php", param="id",
+                            vuln_type="sql_injection")
+            prober._try_direct_confirm(
+                r, "You have an error in your SQL syntax near '1''", "<html>ok</html>", "'")
+            return r
+        r = asyncio.run(_run())
+        assert r.confirmed
+        assert r.confirmed_finding["type"] == "sql_injection"
+
+
+class TestMockReactAgent:
+    """F2.1: mock react_agent 响应提取节点上下文"""
+
+    def test_extracts_endpoint_and_payload(self):
+        from app.agents.llm import _mock_react_response
+        import json
+        messages = [
+            {"role": "system", "content": "你是..."},
+            {"role": "user", "content": (
+                "当前攻击路径:\n- 目标 URL: http://t/vul/rce/rce_ping.php\n"
+                "- 端点: /vul/rce/rce_ping.php\n- 参数: ipaddress\n"
+                "- 漏洞类型: rce\n请输出下一步的 thought + action + params (JSON 格式)。"
+            )},
+        ]
+        resp = json.loads(_mock_react_response(messages))
+        assert resp["action"] == "inject_payload"
+        assert resp["params"]["param"] == "ipaddress"
+        assert resp["params"]["payload"] == ";id"
+
+    def test_fallback_param(self):
+        from app.agents.llm import _mock_react_response
+        import json
+        messages = [{"role": "user", "content": "端点: /x.php\n参数: N/A\n漏洞类型: sqli"}]
+        resp = json.loads(_mock_react_response(messages))
+        assert resp["params"]["param"] == "q"

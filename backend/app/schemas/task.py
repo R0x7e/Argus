@@ -27,7 +27,7 @@ class TaskCreate(BaseModel):
         "mobile_re", "binary_fuzz", "llm_specific"
     ] = Field(description="测试策略")
     config: dict = Field(default_factory=dict, description="任务配置（预算、并发等）")
-    max_iterations: int = Field(default=5, ge=1, description="最大迭代次数")
+    max_iterations: int = Field(default=8, ge=1, description="最大迭代次数")  # 修复(F3.2): 默认 5→8, 加深探索轮次(用户显式配置不受影响)
 
 
 class TaskResponse(BaseModel):

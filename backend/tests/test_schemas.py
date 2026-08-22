@@ -46,7 +46,8 @@ class TestTaskCreate:
             target_config={"target_url": "https://api.example.com"},
             strategy="api_focused",
         )
-        assert task.max_iterations == 5
+        # 修复(F3.2): 默认迭代 5→8(加深探索轮次)
+        assert task.max_iterations == 8
 
     def test_invalid_target_type(self):
         with pytest.raises(ValidationError):

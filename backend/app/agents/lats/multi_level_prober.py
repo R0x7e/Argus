@@ -39,6 +39,11 @@ class ProbeResult:
     # 探测结果
     verdict: str = "unknown"  # "promoted" | "killed" | "needs_retry"
 
+    # 修复(F1.1): 确定性信号直接确认标记 — 强信号(confirmed 级关键词命中
+    # 且基线未含该特征)无需 ReAct 即可确认漏洞, 解决"信号滞留"问题。
+    confirmed: bool = False
+    confirmed_finding: dict | None = None
+
     # 基线
     baseline_status: int = 0
     baseline_length: int = 0
@@ -63,6 +68,14 @@ class ProbeResult:
 # ──── P3: 漏洞类型 → 多 payload 渐进探测 ────
 
 # Round 1: 代表性 payload (快速筛选)
+# 修复(F1.1): 漏洞类型 → 严重度映射(与 actions.py severity_map 一致)
+_VULN_SEVERITY_MAP: dict[str, str] = {
+    "rce": "critical", "sql_injection": "high", "sql_injection_numeric": "high",
+    "ssrf": "high", "lfi": "high", "ssti": "high", "file_upload": "high",
+    "xss": "medium", "idor": "medium", "open_redirect": "medium",
+    "auth_bypass": "high", "info_disclosure": "medium", "path_traversal": "high",
+}
+
 _VULN_TYPE_PROBE_PAYLOAD: dict[str, str] = {
     "sql_injection": "' OR '1'='1",
     "sql_injection_numeric": "1 OR 1=1",
@@ -169,8 +182,38 @@ class QuickProber:
     零 LLM 调用, 可在同一周期内批量完成.
     """
 
+
     def __init__(self):
         pass
+
+    # ── 修复(F1.1): 确定性信号直接确认 ──
+    # Level0 探测命中 confirmed 级信号(如 RCE 注入后 uid= 反射)且基线未含
+    # 该特征时直接确认漏洞 — 不依赖 ReAct/LLM, 解决"信号滞留"。
+    # 守卫: 基线对比(页面自带特征不误报) + 仅 confirmed(关键词)信号,
+    # reflection(strong) 仍交 ReAct 验证。
+    def _try_direct_confirm(self, r: ProbeResult, inject_body: str,
+                            baseline_body: str, probe_payload: str) -> None:
+        """检测注入响应中的确定性信号并直接确认"""
+        matches = detect_signals(inject_body, r.vuln_type, payload_sent=probe_payload)
+        for m in matches:
+            if m.confidence != "confirmed" or not m.evidence:
+                continue
+            # 基线守卫: 特征不得出现在基线响应中(页面自带特征排除)
+            if baseline_body and m.evidence.lower() in baseline_body.lower():
+                continue
+            _sev = _VULN_SEVERITY_MAP.get(r.vuln_type, "high")
+            r.confirmed = True
+            r.confirmed_finding = {
+                "type": r.vuln_type,
+                "severity": _sev,
+                "evidence": f"[{m.method}] {m.evidence}",
+                "payload": probe_payload,
+                "trigger_path": [r.endpoint] + ([r.param] if r.param else []),
+                "evidence_obj": {"tool_verified": True, "detector": "level0",
+                                 "signal_method": m.method, "signal": m.evidence},
+            }
+            logger.info("Level0 直接确认 %s @ %s (信号: %s)", r.vuln_type, r.endpoint, m.evidence)
+            return
 
     async def probe(
         self,
@@ -298,6 +341,13 @@ class QuickProber:
                     err2 = _detect_error_signal(inj_body)
                     if err2:
                         result.signals["sqli_error"] = err2
+
+                # 修复(F1.1): 确定性信号直接确认 — 注入响应出现 confirmed
+                # 级特征且基线未含该特征时, 无需 ReAct 即可确认漏洞。
+                self._try_direct_confirm(
+                    result, inj_body,
+                    baseline.get("body", "") or "", probe_payload,
+                )
 
             # 分类判定
             result.verdict = self._classify(result)
@@ -496,6 +546,10 @@ class QuickProber:
                             result.signals[f"signal_{m.vuln_type}"] = m.evidence
                             break
                     had_signal = True
+                    # 修复(F1.1): round2 同样支持确定性信号直接确认
+                    self._try_direct_confirm(result, inj_body, base_body, payload)
+                    if result.confirmed:
+                        break
                     break
                 # 向后兼容: SQL 错误串
                 err = _detect_error_signal(inj_body)

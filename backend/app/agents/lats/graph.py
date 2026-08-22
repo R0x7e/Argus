@@ -1452,7 +1452,39 @@ async def lats_react_execute_node(state: dict) -> dict:
                 "error": pr.error,
             }]
             # 更新经验价值
-            if pr.verdict == "promoted":
+            # 修复(F1.2): 确定性信号直接确认 — Level0 检测到 confirmed 级
+            # 信号(基线守卫已验证)时, 直接走 finding 链路(复用 3.2 门禁的
+            # tool_verified 证据), 不再送入 ReAct 等待 LLM 确认。
+            if pr.confirmed and pr.confirmed_finding:
+                _cf = pr.confirmed_finding
+                tree.mark_confirmed(node.id)
+                tree.record_finding(_cf)
+                finding = VulnFinding(
+                    id=str(uuid.uuid4()),
+                    hypothesis_id=node.id,
+                    type=_cf.get("type", "unknown"),
+                    severity=_cf.get("severity", "high"),
+                    title=f"[{_cf.get('severity', 'high').upper()}] {_cf.get('type', '')} - {node.state.current_endpoint}",
+                    description=_cf.get("evidence", ""),
+                    trigger_path=_cf.get("trigger_path", [node.state.current_endpoint]),
+                    payload=_cf.get("payload", ""),
+                    reproduction_steps=[f"Level0 探测: 注入 {_cf.get('payload', '')} 后响应出现特征 {_cf.get('evidence', '')}"],
+                    evidence=_cf.get("evidence_obj", {"tool_verified": True, "detector": "level0"}),
+                    verified=True,
+                )
+                bb.findings.append(finding)
+                # 即时落库(4.2 sink 基建)
+                await _persist_finding_sink(task_id, finding)
+                await emit(task_id, "lats_react", "finding_confirmed", {
+                    "type": finding.type, "severity": finding.severity,
+                    "endpoint": node.state.current_endpoint,
+                    "param": node.state.current_param, "steps": 1,
+                    "detector": "level0",
+                    "hypothesis_id": str(node.id),
+                })
+                node.status = NodeStatus.CONFIRMED_VULN
+                promoted_count += 1
+            elif pr.verdict == "promoted":
                 node.empirical_value = max(0.3, node.value_estimate)
                 tree.mark_promoted(node.id, cycle)
                 promoted_count += 1

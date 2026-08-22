@@ -49,6 +49,75 @@ _MOCK_RESPONSES: dict[str, str] = {
         "severity": "low",
         "false_positive_reason": "[MOCK] 模拟数据，非真实验证结果",
     }),
+    # 修复(F2.2): expand mock 返回空建议 — LLM 扩展降级为纯规则扩展
+    # (discovery 驱动), 不再因 unknown_agent 异常。
+    "expand": json.dumps([]),
+}
+
+# 修复(F4.1): 已发送的供应商错误事件集合(task_id, model) — 防止事件刷屏
+_PROVIDER_ERROR_SENT: set[tuple[str, str]] = set()
+
+
+async def _emit_provider_error(task_id: str, model_id: str, error: str) -> None:
+    """修复(F4.1): 向任务事件流发送供应商错误事件(一次性, 前端可见)"""
+    if not task_id:
+        return
+    key = (task_id, model_id)
+    if key in _PROVIDER_ERROR_SENT:
+        return
+    _PROVIDER_ERROR_SENT.add(key)
+    try:
+        import asyncio
+        from app.agents.emit import emit
+        asyncio.ensure_future(emit(
+            task_id, "system", "llm_provider_error",
+            {"content": f"⚠️ LLM 供应商错误(模型 {model_id}): {error}",
+             "model": model_id, "error": error},
+        ))
+    except Exception:
+        pass
+
+
+def _mock_react_response(messages: list[dict[str, str]]) -> str:
+    """修复(F2.1): 生成 react_agent 的 mock 响应 — 从提示词上下文提取
+    当前端点/参数/漏洞类型, 返回确定性注入动作。
+
+    设计要点: mock 只产生"动作决策", 观测由真实工具响应决定 —
+    若注入无信号(如端点不可注入), 检测层不会确认, 不会"假装挖洞"。
+    """
+    import json as _json
+    context = {}
+    for msg in reversed(messages or []):
+        content = msg.get("content", "") if isinstance(msg, dict) else ""
+        if not isinstance(content, str):
+            continue
+        for key, label in (("target_url", "目标 URL"), ("current_endpoint", "端点"),
+                           ("current_param", "参数"), ("vuln_type", "漏洞类型")):
+            if key not in context:
+                import re as _re
+                m = _re.search(rf"{label}: (.*)", content)
+                if m:
+                    context[key] = m.group(1).strip()
+    endpoint = context.get("current_endpoint", "") or context.get("target_url", "")
+    param = context.get("current_param", "N/A")
+    vuln = context.get("vuln_type", "")
+    if param in ("N/A", "None", ""):
+        param = "q"
+    payload = _MOCK_PAYLOAD_BY_VULN.get(vuln, "test")
+    return _json.dumps({
+        "thought": "[MOCK] 执行确定性注入探测",
+        "action": "inject_payload",
+        "params": {"url": endpoint, "param": param, "payload": payload, "method": "GET"},
+    })
+
+
+# 修复(F2.1): mock 模式下 react_agent 的确定性注入载荷(与探测语义同源)
+_MOCK_PAYLOAD_BY_VULN: dict[str, str] = {
+    "sql_injection": "' OR '1'='1", "sql_injection_numeric": "1 OR 1=1",
+    "xss": "<script>alert(1)</script>", "lfi": "/etc/passwd",
+    "path_traversal": "/etc/passwd", "ssrf": "http://127.0.0.1:80",
+    "ssti": "{{7*7}}", "rce": ";id", "open_redirect": "https://evil.com",
+    "idor": "0",
 }
 
 
@@ -232,6 +301,10 @@ class LLMClient:
 
         # Mock 模式
         if self._mock_mode:
+            # 修复(F2.1): react_agent 需要基于节点上下文的决策(messages 注入),
+            # 其余 agent 用固定 mock 响应(expand 已补空数组)。
+            if agent == "react_agent":
+                return _mock_react_response(messages)
             return self._get_mock_response(agent)
 
         # 选择模型
@@ -335,6 +408,32 @@ class LLMClient:
                     continue
 
                 logger.error("LLM 调用失败 (第 %d/%d 次): %s", attempt, max_retries, str(e))
+                # 修复(F4.1): 供应商级错误(403/RegionError/模型不可用) —
+                # 1) 向任务事件流发显式事件(前端可见, 用户感知能力降级)
+                # 2) 首次失败自动用 fallback 模型重试(而非同一模型原地重试)
+                _is_provider_error = (
+                    "403" in error_msg or "region" in error_msg
+                    or "not available" in error_msg or "billing" in error_msg
+                )
+                if _is_provider_error:
+                    await _emit_provider_error(
+                        getattr(self, '_current_task_id', '') or '',
+                        model_id, str(e)[:200],
+                    )
+                    _fb_model = None
+                    try:
+                        _fb_model = self.model_router.routing_table.get(
+                            "react_agent", {}).get("fallback")
+                    except Exception:
+                        pass
+                    if _fb_model and _fb_model != model_id and attempt == 1:
+                        logger.warning(
+                            "供应商错误, 切换 fallback 模型重试: %s → %s",
+                            model_id, _fb_model,
+                        )
+                        model_id = _fb_model
+                        llm = self._create_llm_instance(config, model_id)
+                        continue
                 # 检测模型名不兼容错误并记录明确日志
                 if any(kw in error_msg for kw in ("not found", "does not exist", "not supported", "invalid model")):
                     logger.error("⚠️ 模型名 '%s' 不被供应商 '%s' 支持，请检查 fallback 配置", model_id, config.provider_type)

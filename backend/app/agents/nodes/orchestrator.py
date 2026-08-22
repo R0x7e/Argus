@@ -392,6 +392,24 @@ async def _run_reconnaissance(state: VulnHuntState) -> dict:
     task_config = state.get("task_config", {}) or {}
     target_url = task_config.get("target_url", f"http://{target_host}")
 
+    # 修复(F3.1): 同目标 recon 结果跨任务缓存(30 分钟 TTL) —
+    # 重复扫描同一目标时跳过昂贵的重侦察(约 60s+), 预算用于深层探索。
+    # 缓存异常静默回退(不影响正常侦察)。
+    _RECON_CACHE_TTL = 1800
+    _cache_key = f"recon:{target_url}"
+    try:
+        from app.core.redis import get_redis_client as get_redis
+        _rc = get_redis()
+        _cached = await _rc.get(_cache_key)
+        if _cached:
+            import json as _json_cache
+            _cached_results = _json_cache.loads(_cached)
+            logger.info("Recon 缓存命中: %s (%d 端点来源)", target_url,
+                        len(_cached_results.get("directories", [])))
+            return _cached_results
+    except Exception:
+        pass
+
     recon_results = {
         "subdomains": [],
         "open_ports": [],
@@ -854,6 +872,16 @@ async def _run_reconnaissance(state: VulnHuntState) -> dict:
         len(recon_results["parameters"]),
         len(recon_results["forms"]),
     )
+
+    # 修复(F3.1): 写入 recon 缓存(异常静默)
+    try:
+        import json as _json_cache2
+        from app.core.redis import get_redis_client as get_redis
+        _rc = get_redis()
+        await _rc.setex(_cache_key, _RECON_CACHE_TTL,
+                        _json_cache2.dumps(recon_results, default=str))
+    except Exception:
+        pass
 
     return recon_results
 

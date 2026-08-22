@@ -129,6 +129,16 @@ export default function TaskMonitorPage() {
         </div>
       )}
 
+      {/* LLM 降级提示 — 修复(F4.2): 供应商错误/mock 模式时用户可见能力降级原因 */}
+      {events.some(
+        (e) => e.event_type === "llm_provider_error" || e.event_type === "llm_mock_warning"
+      ) && (
+        <div className="mb-4 rounded-md border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-300">
+          <strong>LLM 降级提示：</strong>
+          AI 决策不可用，当前仅运行确定性探测。请检查 AI 供应商配置或模型可用性。
+        </div>
+      )}
+
       {/* Tab 导航 */}
       <div className="mb-4 flex items-center gap-1 border-b border-argus-border/50 overflow-x-auto">
         {tabs.map((tab) => (
