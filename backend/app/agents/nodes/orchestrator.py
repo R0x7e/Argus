@@ -288,12 +288,21 @@ def _extract_params_from_links(links: list[str]) -> list[dict]:
     return params
 
 
-def _get_llm_client() -> LLMClient:
-    """获取或创建 LLM 客户端单例"""
-    global _llm_client
-    if _llm_client is None:
-        _llm_client = LLMClient()
-    return _llm_client
+def _get_llm_client(task_id: str = "") -> LLMClient:
+    """获取 LLM 客户端 — 修复(D1): 优先复用 LATS 的任务专属注册表
+    (agent_runner 注册的 LLMClient+TokenBudget), 回退模块级单例。
+
+    历史缺陷: 本节点持有独立模块级单例, pipeline 模式完全绕过任务级
+    LLM 隔离与 Token 预算, 并发任务共享客户端且 task_id 事件张冠李戴。
+    """
+    try:
+        from app.agents.lats.graph import _get_llm_client as _lats_llm
+        return _lats_llm(task_id)
+    except Exception:
+        global _llm_client
+        if _llm_client is None:
+            _llm_client = LLMClient()
+        return _llm_client
 
 
 def _build_execution_context(state: VulnHuntState) -> ExecutionContext:
@@ -951,7 +960,7 @@ async def orchestrator_node(state: VulnHuntState) -> dict:
         smart_snippets = recon_results["homepage_info"].get("smart_snippets", [])
         snippets_text = "\n".join(f"  - {s[:300]}" for s in smart_snippets[:4]) if smart_snippets else "无"
 
-        llm = _get_llm_client()
+        llm = _get_llm_client(state.get("task_id", "") if isinstance(state, dict) else getattr(state, "task_id", ""))  # 修复(D1)
         advice_messages = [
             {"role": "system", "content": ORCHESTRATOR_SYSTEM_PROMPT},
             {"role": "user", "content": json.dumps({
@@ -1119,7 +1128,7 @@ async def orchestrator_node(state: VulnHuntState) -> dict:
         )},
     ]
 
-    llm = _get_llm_client()
+    llm = _get_llm_client(state.get("task_id", "") if isinstance(state, dict) else getattr(state, "task_id", ""))  # 修复(D1)
     response_text = await llm.call(agent="orchestrator", messages=messages, task_id=task_id)
     decision = _parse_orchestrator_response(response_text)
 

@@ -93,8 +93,8 @@ class EventBus:
             "tags": tags or [],
         }
 
-        # 发布到 NATS JetStream
-        if self._nats_client:
+        # 发布到 NATS JetStream (修复D5: 受 NATS_ENABLED 配置控制, 失败仅警告)
+        if self._nats_client and getattr(self, "nats_enabled", True):
             try:
                 js = self._nats_client.jetstream()
                 await js.publish(
@@ -105,10 +105,11 @@ class EventBus:
                 # NATS 发布失败不阻塞主流程，仅记录警告
                 logger.warning("nats_publish_failed", error=str(e), task_id=task_id)
 
-        # 3. 广播到 WebSocket 客户端
-        await self._broadcast_ws(task_id, event_payload)
+        # 修复(D5-1): WS 广播从 publish 移除 — 原实现 flush 后即广播,
+        # 调用方 commit 失败时前端收到"已确认"事件但数据未落库(假推送)。
+        # 广播由调用方在 commit 成功后显式调用 broadcast_ws。
 
-        return event_id
+        return event_payload
 
     def subscribe_ws(self, task_id: str, callback: Callable) -> None:
         """
@@ -144,18 +145,30 @@ class EventBus:
             if not self._ws_clients[task_id]:
                 del self._ws_clients[task_id]
 
+    async def broadcast_ws(self, task_id: str, event: dict) -> None:
+        """修复(D5-1): 公开广播入口 — 由事件调用方在 commit 成功后调用,
+        保证"事件已落库"才推送到前端(WS 推送与数据一致性)。"""
+        await self._broadcast_ws(task_id, event)
+
     async def _broadcast_ws(self, task_id: str, event: dict) -> None:
         """
         向所有订阅该任务的 WebSocket 客户端广播事件
 
+        修复(D3): 1s 超时隔离 — 原实现顺序 await, 慢客户端/半开连接会让
+        emit() 卡在 send 上拖死整个 Agent 主循环; 超时/异常的连接自动剔除。
         单个客户端发送失败不影响其他客户端。
         """
-        callbacks = self._ws_clients.get(task_id, [])
+        import asyncio as _asyncio_ws
+        callbacks = list(self._ws_clients.get(task_id, []))
         for cb in callbacks:
             try:
-                await cb(event)
+                await _asyncio_ws.wait_for(cb(event), timeout=1.0)
+            except _asyncio_ws.TimeoutError:
+                logger.warning("ws_broadcast_timeout, 剔除慢连接", task_id=task_id)
+                self.unsubscribe_ws(task_id, cb)
             except Exception as e:
-                logger.warning("ws_broadcast_failed", error=str(e), task_id=task_id)
+                logger.warning("ws_broadcast_failed, 剔除坏连接", error=str(e), task_id=task_id)
+                self.unsubscribe_ws(task_id, cb)
 
 
 # 全局单例（整个应用共享一个事件总线实例）

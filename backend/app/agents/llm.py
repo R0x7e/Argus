@@ -150,8 +150,15 @@ class LLMClient:
             if db_provider:
                 self._provider_config = db_provider
                 if db_provider.default_model:
-                    # 非 Anthropic 供应商: fallback 使用同一模型 (避免不支持的 claude-haiku-4-5)
-                    fb_model = None if db_provider.provider_type == "anthropic" else db_provider.default_model
+                    # 修复(D6): fallback 模型计算 — Anthropic 官方 API 用 haiku;
+                    # 非 Anthropic(custom/网关): fallback=primary(网关模型列表未知,
+                    # 硬塞 claude-haiku-4-5 反而必失败)。
+                    fb_model = db_provider.fallback_model
+                    if fb_model is None:
+                        fb_model = (
+                            None if db_provider.provider_type == "anthropic"
+                            else db_provider.default_model
+                        )
                     self.model_router.update_default_model(db_provider.default_model, fallback_model=fb_model)
                 logger.info(
                     "使用数据库配置的 LLM 供应商: %s (%s)",
@@ -274,13 +281,21 @@ class LLMClient:
                     response = await llm.ainvoke(lc_messages)
 
                 # 记录 Token 消耗
-                if self.token_budget and hasattr(response, "usage_metadata"):
-                    usage = response.usage_metadata
-                    self.token_budget.consume(
-                        agent="llm",
-                        tokens_in=usage.get("input_tokens", 0),
-                        tokens_out=usage.get("output_tokens", 0),
-                    )
+                # 修复(D2): OpenAI 兼容供应商(DeepSeek/Qwen 等)无 usage_metadata
+                # 时按输出字符估算(1 token ≈ 4 字符), 预算对全部供应商生效。
+                if self.token_budget:
+                    usage = getattr(response, "usage_metadata", None) or {}
+                    tokens_in = int(usage.get("input_tokens", 0) or 0)
+                    tokens_out = int(usage.get("output_tokens", 0) or 0)
+                    if not tokens_out and hasattr(response, "content"):
+                        _content = str(response.content)
+                        tokens_out = max(1, len(_content) // 4)  # 估算兜底
+                    if tokens_in or tokens_out:
+                        self.token_budget.consume(
+                            agent="llm",
+                            tokens_in=tokens_in,
+                            tokens_out=tokens_out,
+                        )
                     # v2: 下发 token 使用事件到前端
                     try:
                         from app.agents.emit import emit
@@ -291,8 +306,8 @@ class LLMClient:
                             agent="system",
                             event_type="token_usage",
                             data={
-                                "tokens_in": usage.get("input_tokens", 0),
-                                "tokens_out": usage.get("output_tokens", 0),
+                                "tokens_in": tokens_in,
+                                "tokens_out": tokens_out,
                                 "cumulative_spent": budget.spent if budget else 0,
                                 "cumulative_budget": budget.total_budget if budget else 500000,
                                 "remaining_ratio": round(budget.remaining_ratio(), 4) if budget else 1.0,
@@ -362,6 +377,16 @@ class LLMClient:
                 kwargs["base_url"] = config.base_url
 
             return ChatOpenAI(**kwargs)
+
+    async def reload_provider_config(self) -> None:
+        """修复(D6): 强制重新加载供应商配置(清除缓存, 下次调用生效)。
+
+        用于任务启动时刷新全局单例 — 运行中修改供应商/密钥后,
+        新任务应使用最新配置而非首次快照。
+        """
+        self._initialized = False
+        self._provider_config = None
+        self._mock_mode = False
 
     def _get_mock_response(self, agent: str) -> str:
         response = _MOCK_RESPONSES.get(agent, json.dumps({

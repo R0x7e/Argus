@@ -60,7 +60,9 @@ def _to_response(provider: LLMProvider) -> dict:
 @router.get("/llm-providers", response_model=ApiResponse, summary="获取所有 LLM 供应商配置")
 async def list_providers(
     db: AsyncSession = Depends(get_db),
-    _user: User = Depends(require_role(["admin"])),
+    # 修复(D6): operator 可只读查看供应商(确认当前模型/mock 状态),
+    # 写操作(增删改/测试)仍仅 admin。
+    _user: User = Depends(require_role(["admin", "operator"])),
 ) -> ApiResponse:
     stmt = select(LLMProvider).order_by(LLMProvider.priority, LLMProvider.created_at)
     result = await db.execute(stmt)

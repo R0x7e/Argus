@@ -12,7 +12,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.auth import get_current_user
+from app.core.auth import get_current_user, verify_task_ownership
 from app.core.exceptions import ArgusBaseError
 from app.dependencies import get_db
 from app.models.user import User
@@ -41,6 +41,8 @@ async def list_findings(
     try:
         service = FindingService(db)
         if task_id:
+            # 修复(D4): IDOR 防护 — 跨用户漏洞情报读取拦截
+            await verify_task_ownership(str(task_id), user, db)
             findings, total = await service.get_findings_by_task(
                 task_id=task_id, page=page, page_size=page_size,
             )

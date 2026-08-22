@@ -16,6 +16,15 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 logger = structlog.get_logger()
 
 
+def _get_global_llm_client():
+    """修复(D6-2): 获取 LATS 全局 LLM 单例(可能未初始化, 返回 None)"""
+    try:
+        from app.agents.lats import graph as _lats_graph
+        return getattr(_lats_graph, "_llm_client", None)
+    except Exception:
+        return None
+
+
 def _sanitize_for_db(obj):
     """递归清洗对象中的非 UTF-8 字符串，防止 PostgreSQL UntranslatableCharacterError"""
     if isinstance(obj, str):
@@ -212,8 +221,24 @@ class AgentRunner:
         try:
             from app.agents.lats.graph import register_task_llm_client, unregister_task_llm_client
 
+            # 修复(D6-2): 任务启动前刷新全局 LLM 单例 — 运行中修改供应商配置后,
+            # 新任务立即使用最新配置(首次快照缓存问题)。
+            try:
+                _global_llm = _get_global_llm_client()
+                if _global_llm is not None:
+                    await _global_llm.reload_provider_config()
+            except Exception:
+                pass
+
+            # 修复(D2): Token 预算从任务配置读取(缺省 500_000), 用户可配置
+            # 任务级预算 — 原实现 500k 硬编码与任务配置无联动。
+            _budget = int(
+                task_config.get("token_budget")
+                or task_config.get("config", {}).get("token_budget")
+                or 500_000
+            )
             task_llm = LLMClient()
-            task_llm.token_budget = TokenBudget(task_id=task_id, total_budget=500_000)
+            task_llm.token_budget = TokenBudget(task_id=task_id, total_budget=_budget)
             register_task_llm_client(task_id, task_llm)
 
             # 根据 mode 构建不同的图和初始状态
@@ -339,11 +364,12 @@ class AgentRunner:
                 }
 
                 # 发射任务完成事件
-                await event_bus.publish(
+                # 修复(D5-3): 事件类型用 emit 声明的 task_completed(原为 log)
+                _done_payload = await event_bus.publish(
                     db=db,
                     task_id=task_id,
                     agent="system",
-                    event_type="log",
+                    event_type="task_completed",
                     data={
                         "content": "任务执行完成",
                         "findings_count": findings_count,
@@ -353,6 +379,9 @@ class AgentRunner:
                     },
                 )
                 await db.commit()
+                # 修复(D5-1): commit 成功后广播
+                if _done_payload:
+                    await event_bus.broadcast_ws(task_id, _done_payload)
 
             logger.info(
                 "agent_task_completed",
@@ -393,14 +422,17 @@ class AgentRunner:
                             "timestamp": datetime.now(timezone.utc).isoformat(),
                         },
                     )
-                    await event_bus.publish(
+                    _fail_payload = await event_bus.publish(
                         db=db,
                         task_id=task_id,
                         agent="system",
-                        event_type="error",
+                        event_type="task_failed",
                         data={"content": f"任务执行超时 ({task_timeout}s)，已自动终止"},
                     )
                     await db.commit()
+                    # 修复(D5-1): commit 成功后广播
+                    if _fail_payload:
+                        await event_bus.broadcast_ws(task_id, _fail_payload)
                 except Exception:
                     logger.error("failed_to_update_task_status", task_id=task_id)
             # 同步 Agent 执行状态
@@ -421,14 +453,17 @@ class AgentRunner:
                             "timestamp": datetime.now(timezone.utc).isoformat(),
                         },
                     )
-                    await event_bus.publish(
+                    _fail_payload2 = await event_bus.publish(
                         db=db,
                         task_id=task_id,
                         agent="system",
-                        event_type="error",
+                        event_type="task_failed",
                         data={"content": f"任务执行失败: {str(e)}"},
                     )
                     await db.commit()
+                    # 修复(D5-1): commit 成功后广播
+                    if _fail_payload2:
+                        await event_bus.broadcast_ws(task_id, _fail_payload2)
                 except Exception:
                     # 状态更新失败也不抛异常，避免掩盖原始错误
                     logger.error("failed_to_update_task_status", task_id=task_id)

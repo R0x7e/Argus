@@ -11,7 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.auth import get_current_user
+from app.core.auth import get_current_user, verify_task_ownership
 from app.dependencies import get_db
 from app.models.report import Report
 from app.models.user import User
@@ -35,6 +35,8 @@ async def get_task_report(
 ) -> ApiResponse[ReportResponse]:
     """获取指定任务的汇总报告"""
     try:
+        # 修复(D4): IDOR 防护
+        await verify_task_ownership(str(task_id), user, db)
         stmt = select(Report).where(Report.task_id == task_id).order_by(Report.created_at.desc())
         result = await db.execute(stmt)
         report = result.scalar_one_or_none()

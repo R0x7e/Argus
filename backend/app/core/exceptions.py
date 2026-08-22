@@ -49,11 +49,12 @@ class AgentError(ArgusBaseError):
 
 
 class BudgetExceededError(ArgusBaseError):
-    """预算超限异常（API 调用费用超出限制）"""
+    """预算超限异常（Token 预算超出限制）"""
 
     def __init__(self, budget_limit: float, current_cost: float) -> None:
+        # 修复(D2): 消息单位修正 — 原实现用 $ 描述 token 数(实为 token 计数)
         super().__init__(
-            message=f"预算超限: 限额 ${budget_limit:.2f}, 当前消耗 ${current_cost:.2f}",
+            message=f"Token 预算超限: 限额 {int(budget_limit)} tokens, 当前消耗 {int(current_cost)} tokens",
             code="BUDGET_EXCEEDED",
         )
         self.budget_limit = budget_limit

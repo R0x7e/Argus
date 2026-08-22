@@ -96,6 +96,8 @@ async def get_task(
 ) -> ApiResponse[TaskResponse]:
     """获取单个任务的详细信息"""
     try:
+        # 修复(D4): IDOR 防护 — 任务详情含目标 URL/进度, 需归属校验
+        await verify_task_ownership(str(task_id), user, db)
         service = TaskService(db)
         task = await service.get_task(task_id)
         return ApiResponse(data=TaskResponse.model_validate(task))

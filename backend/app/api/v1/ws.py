@@ -65,6 +65,25 @@ async def task_event_stream(
         await websocket.close(code=4001, reason="Token 无效或已过期")
         return
 
+    # 修复(D4): WS 任务归属校验 — 任意登录用户可订阅他人任务事件流,
+    # 并可对他人运行中的搜索树执行 create_branch/kill_node 等干预指令。
+    # 复用 REST 的 verify_task_ownership(admin 通, 其他用户仅限本人任务)。
+    try:
+        from app.core.database import async_session_factory as _ws_sf
+        from app.core.auth import verify_task_ownership as _verify_own
+        from app.models.user import User as _User
+        async with _ws_sf() as _db:
+            _uid = payload.get("sub", "")
+            _user = await _db.get(_User, _uid)
+            if _user is None:
+                await websocket.close(code=4001, reason="用户不存在")
+                return
+            await _verify_own(str(task_id), _user, _db)
+    except Exception as _ws_e:
+        logger.warning("ws_ownership_rejected", task_id=task_id, error=str(_ws_e))
+        await websocket.close(code=4003, reason="无权访问该任务")
+        return
+
     await websocket.accept()
     logger.info("ws_client_connected", task_id=task_id)
 

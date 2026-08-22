@@ -64,7 +64,7 @@ async def emit(
         from app.core.event_bus import event_bus
 
         async with async_session_factory() as db:
-            await event_bus.publish(
+            event_payload = await event_bus.publish(
                 db=db,
                 task_id=task_id,
                 agent=agent,
@@ -73,6 +73,10 @@ async def emit(
                 tags=tags,
             )
             await db.commit()
+            # 修复(D5-1): commit 成功后才广播 WS — 原实现在 publish 内
+            # flush 后即推送, commit 失败时前端看到假事件
+            if event_payload:
+                await event_bus.broadcast_ws(task_id, event_payload)
     except Exception as e:
         if event_type in _CRITICAL_EVENT_TYPES:
             # 关键事件发布失败，向上传播以确保数据一致性
